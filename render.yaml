@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: evaluasi-sse
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    # --proxy-headers: tanpa ini semua peserta terlihat berasal dari satu IP dan kena rate limit bersama
+    startCommand: cd backend && uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips='*'
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: SECRET_KEY
+        generateValue: true
