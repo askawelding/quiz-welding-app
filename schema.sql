@@ -1,6 +1,7 @@
 -- PostgreSQL 14+. Jalankan sekali (psql atau SQL editor Neon/Supabase): psql "$DATABASE_URL" -f schema.sql
 CREATE TABLE IF NOT EXISTS participants (
   id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  participant_code VARCHAR(20),
   name_original VARCHAR(100) NOT NULL,
   name_norm VARCHAR(100) NOT NULL UNIQUE,
   department VARCHAR(100) NOT NULL,
@@ -9,6 +10,44 @@ CREATE TABLE IF NOT EXISTS participants (
   retry_granted_at TIMESTAMP,
   created_at TIMESTAMP NOT NULL DEFAULT (now() AT TIME ZONE 'utc')
 );
+
+ALTER TABLE participants ADD COLUMN IF NOT EXISTS participant_code VARCHAR(20);
+WITH prefixes AS (
+  SELECT
+    id,
+    CASE
+      WHEN lower(trim(department)) LIKE 'welding%' THEN 'WD'
+      ELSE upper(substr(regexp_replace(trim(department), '[^[:alnum:]]', '', 'g') || 'X', 1, 2))
+    END AS prefix
+  FROM participants
+  WHERE participant_code IS NULL
+),
+ranked AS (
+  SELECT
+    id,
+    prefix,
+    row_number() OVER (PARTITION BY prefix ORDER BY id) AS sequence
+  FROM prefixes
+),
+existing AS (
+  SELECT
+    left(participant_code, 2) AS prefix,
+    max(substring(participant_code FROM 3)::integer) AS sequence
+  FROM participants
+  WHERE participant_code ~ '^[A-Z]{2}[0-9]+$'
+  GROUP BY left(participant_code, 2)
+)
+UPDATE participants AS participant
+SET participant_code = ranked.prefix || lpad(
+  (coalesce(existing.sequence, 0) + ranked.sequence)::text,
+  3,
+  '0'
+)
+FROM ranked
+LEFT JOIN existing USING (prefix)
+WHERE participant.id = ranked.id;
+ALTER TABLE participants ALTER COLUMN participant_code SET NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_participants_code ON participants(participant_code);
 
 CREATE TABLE IF NOT EXISTS attempts (
   id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,

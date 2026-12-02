@@ -1,16 +1,19 @@
-import io, os, secrets, time
+import io, os, re, secrets, time, unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
+from xml.etree.ElementTree import ParseError
+from zipfile import BadZipFile
 
 import psycopg
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
+from openpyxl.utils.exceptions import InvalidFileException
 from pydantic import BaseModel, Field
 
 from . import core
@@ -32,8 +35,7 @@ if _origins:
     )
 
 Q_BY_ID = {q["id"]: q for q in core.QUESTIONS}
-TIME_PER_QUESTION_SECONDS = 10
-ATTEMPT_TIME_LIMIT_SECONDS = core.TOTAL * TIME_PER_QUESTION_SECONDS
+ATTEMPT_TIME_LIMIT_SECONDS = 5 * 60
 MSG_DONE = "Anda sudah pernah mengikuti evaluasi ini. Jika ingin melakukan pengulangan, silakan hubungi administrator."
 MSG_PROGRESS = (
     "Evaluasi dengan nama ini sedang berjalan. Lanjutkan di perangkat/browser yang sama. "
@@ -67,6 +69,45 @@ def ensure_timer_started(cur, attempt):
         started = cur.fetchone()
     attempt["timer_started_at"] = started["timer_started_at"]
     return attempt["timer_started_at"]
+
+
+def complete_expired_attempt(cur, attempt):
+    cur.execute("SELECT * FROM attempts WHERE id=%s FOR UPDATE", (attempt["id"],))
+    current = cur.fetchone()
+    if current is None or current["status"] != "IN_PROGRESS":
+        return False
+    timer_started_at = ensure_timer_started(cur, current)
+    if remaining_time_ms(timer_started_at) > 0:
+        return False
+
+    cur.execute(
+        "SELECT question_id, answer FROM answers WHERE attempt_id=%s",
+        (current["id"],),
+    )
+    answers = {row["question_id"]: row["answer"] for row in cur.fetchall()}
+    result = core.score(answers)
+    for question_id, is_correct in result["per_question"].items():
+        cur.execute(
+            "UPDATE answers SET is_correct=%s WHERE attempt_id=%s AND question_id=%s",
+            (bool(is_correct), current["id"], question_id),
+        )
+
+    deadline = timer_started_at + timedelta(seconds=ATTEMPT_TIME_LIMIT_SECONDS)
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    cur.execute(
+        "UPDATE attempts SET status='COMPLETED', finished_at=%s, score=%s, "
+        "correct_count=%s, wrong_count=%s "
+        "WHERE id=%s AND status='IN_PROGRESS' AND timer_started_at <= %s",
+        (
+            min(now, deadline),
+            result["score"],
+            result["correct"],
+            result["wrong"],
+            current["id"],
+            deadline,
+        ),
+    )
+    return cur.rowcount > 0
 
 
 def ip(request: Request) -> str:
@@ -121,32 +162,36 @@ def set_csrf_cookie(response: Response, request: Request, max_age: int) -> str:
 
 # ============ PESERTA ============
 class StartIn(BaseModel):
-    name: str = Field(min_length=3, max_length=100)
-    department: str = Field(min_length=2, max_length=100)
+    participant_code: str = Field(min_length=5, max_length=20)
 
 
-def _start(cur, name: str, dept: str):
-    norm = core.normalize_name(name)
-    cur.execute("SELECT * FROM participants WHERE name_norm=%s FOR UPDATE", (norm,))
+def _start(cur, participant_code: str):
+    code = participant_code.strip().upper()
+    cur.execute("SELECT * FROM participants WHERE participant_code=%s FOR UPDATE", (code,))
     p = cur.fetchone()
     if p is None:
-        cur.execute(
-            "INSERT INTO participants (name_original, name_norm, department) VALUES (%s,%s,%s) RETURNING id",
-            (name, norm, dept),
-        )
-        pid, no = cur.fetchone()["id"], 1
-    else:
-        pid = p["id"]
-        cur.execute(
-            "SELECT status FROM attempts WHERE participant_id=%s ORDER BY attempt_no DESC LIMIT 1",
-            (pid,),
-        )
-        last = cur.fetchone()
+        raise HTTPException(404, "Peserta tidak terdaftar. Hubungi administrator.")
+    pid = p["id"]
+    cur.execute(
+        "SELECT id, status, timer_started_at FROM attempts "
+        "WHERE participant_id=%s ORDER BY attempt_no DESC LIMIT 1",
+        (pid,),
+    )
+    last = cur.fetchone()
+    if last:
+        if (
+            last["status"] == "IN_PROGRESS"
+            and last["timer_started_at"] is not None
+            and remaining_time_ms(last["timer_started_at"]) == 0
+        ):
+            complete_expired_attempt(cur, last)
+            cur.execute(
+                "SELECT status FROM attempts WHERE id=%s", (last["id"],)
+            )
+            last["status"] = cur.fetchone()["status"]
+        if last["status"] == "IN_PROGRESS":
+            raise HTTPException(409, {"code": "IN_PROGRESS", "message": MSG_PROGRESS})
         if not p["retry_allowed"]:
-            if last and last["status"] == "IN_PROGRESS":
-                raise HTTPException(
-                    409, {"code": "IN_PROGRESS", "message": MSG_PROGRESS}
-                )
             raise HTTPException(409, {"code": "COMPLETED", "message": MSG_DONE})
         cur.execute(
             "SELECT COALESCE(MAX(attempt_no),0)+1 AS n FROM attempts WHERE participant_id=%s",
@@ -154,6 +199,8 @@ def _start(cur, name: str, dept: str):
         )
         no = cur.fetchone()["n"]
         cur.execute("UPDATE participants SET retry_allowed=FALSE WHERE id=%s", (pid,))
+    else:
+        no = 1
     token, h = core.new_token()
     cur.execute(
         "INSERT INTO attempts (participant_id, attempt_no, token_hash, timer_started_at) "
@@ -166,18 +213,30 @@ def _start(cur, name: str, dept: str):
 @app.post("/api/start")
 def start(body: StartIn, request: Request):
     limit(request, "start", 20)
-    name, dept = core.clean_display(body.name), core.clean_display(body.department)
-    if len(name) < 3 or len(dept) < 2:
-        raise HTTPException(422, "Nama/departemen terlalu pendek.")
     for attempt in (1, 2):
         try:
             with tx() as cur:
-                return {"token": _start(cur, name, dept)}
+                return {"token": _start(cur, body.participant_code)}
         except (
             psycopg.errors.UniqueViolation
         ):  # dua permintaan bersamaan: ulangi, jalur "sudah ada"
             if attempt == 2:
                 raise HTTPException(409, {"code": "COMPLETED", "message": MSG_DONE})
+
+
+@app.get("/api/participants")
+def find_participants(q: str = ""):
+    query = re.sub(r"[%_]", "", core.normalize_name(q.strip()))
+    if len(query) < 2:
+        return {"rows": []}
+    with tx() as cur:
+        cur.execute(
+            """SELECT participant_code, name_original, department FROM participants
+            WHERE name_norm LIKE %s ORDER BY name_norm LIMIT 20""",
+            (f"%{query}%",),
+        )
+        rows = cur.fetchall()
+    return {"rows": rows}
 
 
 def get_attempt(cur, authorization, lock=False):
@@ -199,6 +258,10 @@ def attempt_state(authorization: str | None = Header(None)):
         if a["status"] != "IN_PROGRESS":
             return {"status": a["status"]}
         timer_started_at = ensure_timer_started(cur, a)
+        if remaining_time_ms(timer_started_at) == 0:
+            complete_expired_attempt(cur, a)
+            cur.execute("SELECT status FROM attempts WHERE id=%s", (a["id"],))
+            return {"status": cur.fetchone()["status"]}
         cur.execute(
             "SELECT question_id, answer FROM answers WHERE attempt_id=%s", (a["id"],)
         )
@@ -422,6 +485,193 @@ def summary(_: str = Depends(admin)):
     }
 
 
+def department_prefix(department: str) -> str:
+    compact = "".join(
+        character
+        for character in unicodedata.normalize("NFKC", department)
+        if character.isalnum()
+    )
+    if compact.lower().startswith("welding"):
+        return "WD"
+    return (compact.upper() + "XX")[:2]
+
+
+@app.get("/api/admin/participants")
+def admin_participants(q: str = "", _: str = Depends(admin)):
+    query = re.sub(r"[%_]", "", core.normalize_name(q.strip()))
+    clause = "WHERE name_norm LIKE %s" if query else ""
+    values = (f"%{query}%",) if query else ()
+    with tx() as cur:
+        cur.execute(f"SELECT COUNT(*) AS total FROM participants {clause}", values)
+        total = cur.fetchone()["total"]
+        cur.execute(
+            f"""SELECT id AS participant_id, participant_code, name_original, department FROM participants
+            {clause} ORDER BY name_norm LIMIT 50""",
+            values,
+        )
+        rows = cur.fetchall()
+    return {"total": total, "rows": rows}
+
+
+@app.post("/api/admin/participants/import")
+async def import_participants(request: Request, who: str = Depends(admin_csrf)):
+    content_length = request.headers.get("content-length")
+    if content_length and content_length.isdigit() and int(content_length) > 5 * 1024 * 1024:
+        raise HTTPException(413, "Ukuran file maksimal 5 MB.")
+    content = await request.body()
+    if not content or len(content) > 5 * 1024 * 1024:
+        raise HTTPException(422, "File Excel kosong atau melebihi 5 MB.")
+    try:
+        workbook = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+        sheet = workbook.worksheets[0]
+        iterator = sheet.iter_rows(values_only=True)
+        header = next(iterator, None)
+    except (
+        BadZipFile,
+        InvalidFileException,
+        IndexError,
+        KeyError,
+        OSError,
+        ParseError,
+        ValueError,
+    ) as error:
+        raise HTTPException(422, "File Excel .xlsx tidak valid atau tidak dapat dibaca.") from error
+    if not header:
+        workbook.close()
+        raise HTTPException(422, "Sheet pertama tidak memiliki header.")
+
+    normalize_header = lambda value: re.sub(r"[\s_-]", "", str(value or "").lower())
+    headers = [normalize_header(value) for value in header]
+    name_column = next(
+        (i for i, value in enumerate(headers) if value in ("nama", "namalengkap", "name", "fullname")),
+        None,
+    )
+    department_column = next(
+        (i for i, value in enumerate(headers) if value in ("departemen", "department", "dept")),
+        None,
+    )
+    if name_column is None or department_column is None:
+        workbook.close()
+        raise HTTPException(422, "Kolom wajib pada sheet pertama: Nama dan Departemen.")
+
+    records = []
+    rejected = []
+    try:
+        for row_number, row in enumerate(iterator, start=2):
+            if row_number > 5001:
+                raise HTTPException(422, "Maksimal 5.000 baris peserta per impor.")
+            name = (
+                core.clean_display(str(row[name_column] or ""))
+                if name_column < len(row)
+                else ""
+            )
+            department = (
+                core.clean_display(str(row[department_column] or ""))
+                if department_column < len(row)
+                else ""
+            )
+            if not name and not department:
+                continue
+            if not 3 <= len(name) <= 100 or not 2 <= len(department) <= 100:
+                rejected.append(row_number)
+                continue
+            records.append((name, core.normalize_name(name), department))
+    except (BadZipFile, OSError, ParseError, ValueError) as error:
+        raise HTTPException(422, "Data pada sheet pertama tidak dapat dibaca.") from error
+    finally:
+        workbook.close()
+
+    with tx() as cur:
+        cur.execute("SELECT participant_code, name_norm FROM participants")
+        existing = cur.fetchall()
+        names = {row["name_norm"] for row in existing}
+        sequences = {}
+        for row in existing:
+            match = re.fullmatch(r"([A-Z]{2})(\d+)", row["participant_code"] or "")
+            if match:
+                sequences[match.group(1)] = max(
+                    sequences.get(match.group(1), 0), int(match.group(2))
+                )
+        file_names = set()
+        imported = 0
+        skipped = 0
+        for name, name_norm, department in records:
+            if name_norm in names or name_norm in file_names:
+                skipped += 1
+                continue
+            file_names.add(name_norm)
+            prefix = department_prefix(department)
+            sequences[prefix] = sequences.get(prefix, 0) + 1
+            participant_code = f"{prefix}{sequences[prefix]:03d}"
+            cur.execute(
+                """INSERT INTO participants
+                (participant_code, name_original, name_norm, department)
+                VALUES (%s, %s, %s, %s)""",
+                (participant_code, name, name_norm, department),
+            )
+            imported += 1
+        cur.execute(
+            """INSERT INTO audit_logs (admin_username, action, detail)
+            VALUES (%s, 'IMPORT_PARTICIPANTS', %s)""",
+            (
+                who,
+                f"{imported} peserta ditambahkan; {skipped} duplikat dilewati; {len(rejected)} baris tidak valid",
+            ),
+        )
+    return {
+        "imported": imported,
+        "skipped": skipped,
+        "rejected_count": len(rejected),
+    }
+
+
+class ParticipantUpdateIn(BaseModel):
+    name: str = Field(min_length=3, max_length=100)
+    department: str = Field(min_length=2, max_length=100)
+
+
+@app.put("/api/admin/participants/{participant_id}")
+def update_participant(
+    participant_id: int,
+    body: ParticipantUpdateIn,
+    request: Request,
+    who: str = Depends(admin_csrf),
+):
+    name = core.clean_display(body.name)
+    department = core.clean_display(body.department)
+    if len(name) < 3 or len(department) < 2:
+        raise HTTPException(422, "Nama dan departemen terlalu pendek.")
+    name_norm = core.normalize_name(name)
+    with tx() as cur:
+        cur.execute(
+            "SELECT name_original, department FROM participants WHERE id=%s FOR UPDATE",
+            (participant_id,),
+        )
+        current = cur.fetchone()
+        if not current:
+            raise HTTPException(404, "Peserta tidak ditemukan.")
+        cur.execute(
+            "SELECT id FROM participants WHERE name_norm=%s AND id<>%s",
+            (name_norm, participant_id),
+        )
+        if cur.fetchone():
+            raise HTTPException(409, "Nama tersebut sudah digunakan peserta lain.")
+        cur.execute(
+            "UPDATE participants SET name_original=%s, name_norm=%s, department=%s WHERE id=%s",
+            (name, name_norm, department, participant_id),
+        )
+        detail = (
+            f"Ubah peserta: {current['name_original']} / {current['department']} "
+            f"-> {name} / {department}"
+        )[:250]
+        cur.execute(
+            """INSERT INTO audit_logs (admin_username, action, participant_id, detail)
+            VALUES (%s, 'UPDATE_PARTICIPANT', %s, %s)""",
+            (who, participant_id, detail),
+        )
+    return {"ok": True}
+
+
 SORTS = {
     "date_desc": "a.started_at DESC",
     "date_asc": "a.started_at ASC",
@@ -460,15 +710,36 @@ def attempts(
             args,
         )
         total = cur.fetchone()["n"]
-        cur.execute(
-            f"""SELECT a.id, a.attempt_no, a.status, a.score, a.correct_count, a.wrong_count, a.started_at, a.finished_at,
-            p.id AS participant_id, p.name_original, p.department, p.retry_allowed
-            FROM attempts a JOIN participants p ON p.id=a.participant_id WHERE {w}
-            ORDER BY {SORTS.get(sort, SORTS["date_desc"])} LIMIT %s OFFSET %s""",
-            args + [size, (page - 1) * size],
-        )
-        rows = cur.fetchall()
+        def load_rows():
+            cur.execute(
+                f"""SELECT a.id, a.attempt_no, a.status, a.score, a.correct_count, a.wrong_count,
+                a.started_at, a.finished_at, a.timer_started_at,
+                p.id AS participant_id, p.name_original, p.department, p.retry_allowed
+                FROM attempts a JOIN participants p ON p.id=a.participant_id WHERE {w}
+                ORDER BY {SORTS.get(sort, SORTS["date_desc"])} LIMIT %s OFFSET %s""",
+                args + [size, (page - 1) * size],
+            )
+            return cur.fetchall()
+
+        rows = load_rows()
+        refresh = False
+        for row in rows:
+            if (
+                row["status"] == "IN_PROGRESS"
+                and row["timer_started_at"] is not None
+                and remaining_time_ms(row["timer_started_at"]) == 0
+            ):
+                complete_expired_attempt(cur, row)
+                refresh = True
+        if refresh:
+            cur.execute(
+                f"SELECT COUNT(*) AS n FROM attempts a JOIN participants p ON p.id=a.participant_id WHERE {w}",
+                args,
+            )
+            total = cur.fetchone()["n"]
+            rows = load_rows()
     for r in rows:
+        r.pop("timer_started_at", None)
         r["score"] = None if r["score"] is None else float(r["score"])
         r["started_at"], r["finished_at"] = iso(r["started_at"]), iso(r["finished_at"])
     return {"total": total, "page": page, "size": size, "rows": rows}
@@ -485,6 +756,18 @@ def attempt_detail(attempt_id: int, _: str = Depends(admin)):
         a = cur.fetchone()
         if not a:
             raise HTTPException(404, "Tidak ditemukan.")
+        if (
+            a["status"] == "IN_PROGRESS"
+            and a["timer_started_at"] is not None
+            and remaining_time_ms(a["timer_started_at"]) == 0
+        ):
+            complete_expired_attempt(cur, a)
+            cur.execute(
+                "SELECT a.*, p.name_original, p.department FROM attempts a "
+                "JOIN participants p ON p.id=a.participant_id WHERE a.id=%s",
+                (attempt_id,),
+            )
+            a = cur.fetchone()
         rows = review_rows(cur, attempt_id)
     secs = (
         int(

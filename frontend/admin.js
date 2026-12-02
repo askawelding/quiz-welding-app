@@ -74,6 +74,18 @@ function login(msg) {
     });
   const err = el("div", { class: "err", role: "alert", hidden: !msg }, msg);
   const submit = el("button", { type: "submit" }, "Masuk ke dashboard");
+  const brandLink = () =>
+    el(
+      "a",
+      { class: "login-brand", href: "/" },
+      el("img", { src: "/icon.svg", alt: "", class: "login-logo" }),
+      el(
+        "span",
+        {},
+        el("b", {}, "Welding Department"),
+        el("small", {}, "PT. Auto Aska Indonesia"),
+      ),
+    );
   show(
     el(
       "main",
@@ -81,17 +93,7 @@ function login(msg) {
       el(
         "section",
         { class: "login-story", "aria-labelledby": "login-story-title" },
-        el(
-          "a",
-          { class: "login-brand", href: "/" },
-          el("img", { src: "/icon.svg", alt: "", class: "login-logo" }),
-          el(
-            "span",
-            {},
-            el("b", {}, "Welding Department"),
-            el("small", {}, "PT. Auto Aska Indonesia"),
-          ),
-        ),
+        brandLink(),
         el(
           "div",
           { class: "login-story-copy" },
@@ -126,6 +128,12 @@ function login(msg) {
           class: "admin-login-wrap",
           "aria-label": "Masuk sebagai administrator",
         },
+        el(
+          "div",
+          { class: "admin-login-mobile-header" },
+          el("a", { class: "top-link", href: "/" }, "Kembali ke evaluasi"),
+          brandLink(),
+        ),
         el("a", { class: "top-link login-back", href: "/" }, "Kembali ke evaluasi"),
         el(
           "form",
@@ -178,7 +186,97 @@ async function dash() {
       id: "overview",
       "aria-label": "Ringkasan evaluasi",
     }),
+    rosterBody = el("tbody"),
+    rosterCount = el("p", { class: "small muted", role: "status", "aria-live": "polite" }),
+    rosterError = el("p", { class: "err", role: "alert", hidden: true }),
     error = el("p", { class: "err", role: "alert", hidden: true });
+  let rosterQuery = "";
+  let rosterTimer;
+  const rosterSearch = el("input", {
+    type: "search",
+    name: "participant-search",
+    placeholder: "Cari nama peserta",
+    "aria-label": "Cari peserta terdaftar",
+    oninput: () => {
+      clearTimeout(rosterTimer);
+      rosterTimer = setTimeout(() => {
+        rosterQuery = rosterSearch.value.trim();
+        loadRoster();
+      }, 250);
+    },
+  });
+  const importHint = el(
+    "p",
+    { class: "small muted participant-import-hint" },
+    "Sheet pertama, baris pertama: kolom Nama dan Departemen. ID dibuat otomatis.",
+  );
+  const rosterFile = el("input", {
+    id: "participant-xlsx",
+    name: "participant-file",
+    type: "file",
+    accept: ".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    required: true,
+    onchange: () => {
+      importHint.hidden = false;
+    },
+  });
+  const importButton = el(
+    "button",
+    { type: "submit", class: "participant-import-button" },
+    "Import peserta",
+  );
+  const importForm = el(
+    "form",
+    {
+      class: "participant-import-form",
+      "aria-labelledby": "participant-import-title",
+      onsubmit: async (event) => {
+        event.preventDefault();
+        rosterError.hidden = true;
+        const file = rosterFile.files?.[0];
+        if (!file) {
+          rosterError.textContent = "Pilih file Excel .xlsx terlebih dahulu.";
+          rosterError.hidden = false;
+          rosterFile.focus();
+          return;
+        }
+        importButton.disabled = true;
+        try {
+          const result = await call("/api/admin/participants/import", {
+            method: "POST",
+            rawBody: file,
+            contentType:
+              file.type ||
+              "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+          });
+          const invalidRows = result.rejected_count
+            ? ` ${result.rejected_count} baris tidak valid dilewati.`
+            : "";
+          rosterFile.value = "";
+          importHint.hidden = true;
+          await load();
+          alertModal(
+            `Impor selesai: ${result.imported} peserta baru ditambahkan, ${result.skipped} nama yang sudah terdaftar dilewati.${invalidRows}`,
+          );
+        } catch (e) {
+          if (e.status === 401 || e.status === 403) return;
+          rosterError.textContent = e.message;
+          rosterError.hidden = false;
+        } finally {
+          importButton.disabled = false;
+        }
+      },
+    },
+    el(
+      "div",
+      { class: "participant-file-field" },
+      el("label", { for: "participant-xlsx" }, "Pilih file Excel (.xlsx)"),
+      rosterFile,
+    ),
+    el("div", { class: "participant-import-actions" }, importButton),
+    importHint,
+    rosterError,
+  );
   const field = (label, control) =>
     el("label", { class: "filter-field" }, el("span", {}, label), control);
   const depSel = el(
@@ -437,6 +535,69 @@ async function dash() {
       el(
         "section",
         {
+          class: "admin-panel participant-roster-panel",
+          "aria-labelledby": "participant-import-title",
+        },
+        el(
+          "div",
+          { class: "section-head" },
+          el(
+            "div",
+            {},
+            el("h2", { id: "participant-import-title" }, "Daftar peserta"),
+            el(
+              "p",
+              { class: "muted" },
+              "Hanya peserta di daftar ini yang dapat memulai evaluasi.",
+            ),
+          ),
+        ),
+        importForm,
+        el("h3", { class: "roster-list-title" }, "Peserta terdaftar"),
+        el(
+          "div",
+          { class: "tools admin-tools roster-tools" },
+          el(
+            "search",
+            { class: "roster-search" },
+            field("Cari peserta", rosterSearch),
+          ),
+        ),
+        rosterCount,
+        el(
+          "div",
+          {
+            class: "tbl admin-table-region",
+            role: "region",
+            "aria-label": "Daftar peserta terdaftar",
+            tabindex: 0,
+          },
+          el(
+            "table",
+            { class: "admin-table roster-table" },
+            el(
+              "caption",
+              { class: "visually-hidden" },
+              "Peserta terdaftar beserta ID, nama, departemen, dan aksi.",
+            ),
+            el(
+              "thead",
+              {},
+              el(
+                "tr",
+                {},
+                ["ID", "Nama", "Departemen", "Aksi"].map((heading) =>
+                  el("th", { scope: "col" }, heading),
+                ),
+              ),
+            ),
+            rosterBody,
+          ),
+        ),
+      ),
+      el(
+        "section",
+        {
           class: "admin-panel",
           id: "attempts",
           "aria-labelledby": "attempts-title",
@@ -511,6 +672,7 @@ async function dash() {
         s.departments.forEach((d) =>
           depSel.append(el("option", { value: d }, d)),
         );
+      await loadRoster();
       const qs = new URLSearchParams({
         q: st.q,
         department: st.department,
@@ -667,6 +829,148 @@ async function dash() {
       error.hidden = false;
     }
   }
+  async function loadRoster() {
+    rosterError.hidden = true;
+    try {
+      const params = new URLSearchParams({ q: rosterQuery });
+      const roster = await call("/api/admin/participants?" + params);
+      rosterCount.textContent = roster.total > roster.rows.length
+        ? `Menampilkan ${roster.rows.length} dari ${roster.total} peserta.`
+        : `${roster.total} peserta terdaftar.`;
+      rosterBody.replaceChildren(
+        ...(
+          roster.rows.length
+            ? roster.rows.map((participant) =>
+                el(
+                  "tr",
+                  {},
+                    el("td", {}, participant.participant_code),
+                    el("td", {}, participant.name_original),
+                    el("td", {}, participant.department),
+                    el(
+                      "td",
+                      {},
+                      el(
+                        "div",
+                        { class: "row-actions" },
+                        el(
+                          "button",
+                          {
+                            class: "sm ghost",
+                            type: "button",
+                            onclick: () => editParticipant(participant),
+                          },
+                          "Edit",
+                        ),
+                        el(
+                          "button",
+                          {
+                            class: "sm danger",
+                            type: "button",
+                            onclick: () => deleteParticipant(participant),
+                          },
+                          "Hapus",
+                        ),
+                      ),
+                    ),
+                ),
+              )
+            : [el("tr", {}, el("td", { colspan: 4 }, "Belum ada peserta terdaftar."))]
+        ),
+      );
+    } catch (e) {
+      if (e.status === 401 || e.status === 403) return;
+      rosterError.textContent = e.message;
+      rosterError.hidden = false;
+    }
+  }
+  function editParticipant(participant) {
+    const nameInput = el("input", {
+      id: "participant-edit-name",
+      name: "name",
+      type: "text",
+      minlength: 3,
+      maxlength: 100,
+      required: true,
+      autocomplete: "name",
+      value: participant.name_original,
+    });
+    const departmentInput = el("input", {
+      id: "participant-edit-department",
+      name: "department",
+      type: "text",
+      minlength: 2,
+      maxlength: 100,
+      required: true,
+      value: participant.department,
+    });
+    const editError = el("p", { class: "err", role: "alert", hidden: true });
+    const save = el("button", { type: "submit" }, "Simpan perubahan");
+    const dialog = el(
+      "dialog",
+      {
+        class: "app-dialog participant-edit-dialog",
+        "aria-labelledby": "participant-edit-title",
+      },
+      el("h1", { id: "participant-edit-title" }, "Edit peserta"),
+      el(
+        "p",
+        { class: "muted participant-edit-code" },
+        "ID peserta ",
+        el("code", {}, participant.participant_code),
+        " tidak dapat diubah.",
+      ),
+      el(
+        "form",
+        {
+          class: "participant-edit-form",
+          "aria-labelledby": "participant-edit-title",
+          onsubmit: async (event) => {
+            event.preventDefault();
+            editError.hidden = true;
+            save.disabled = true;
+            try {
+              await call(`/api/admin/participants/${participant.participant_id}`, {
+                method: "PUT",
+                body: {
+                  name: nameInput.value,
+                  department: departmentInput.value,
+                },
+              });
+              dialog.close();
+              await load();
+              alertModal("Data peserta berhasil diperbarui.");
+            } catch (e) {
+              if (e.status === 401 || e.status === 403) return;
+              editError.textContent = e.message;
+              editError.hidden = false;
+              if (e.status === 409) nameInput.focus();
+            } finally {
+              save.disabled = false;
+            }
+          },
+        },
+        el("label", { for: nameInput.id }, "Nama lengkap"),
+        nameInput,
+        el("label", { for: departmentInput.id }, "Departemen"),
+        departmentInput,
+        editError,
+        el(
+          "div",
+          { class: "dialog-actions" },
+          el(
+            "button",
+            { class: "ghost", type: "button", onclick: () => dialog.close() },
+            "Batal",
+          ),
+          save,
+        ),
+      ),
+    );
+    dialog.addEventListener("close", () => dialog.remove());
+    document.body.append(dialog);
+    dialog.showModal();
+  }
   async function allow(x) {
     const warn =
       x.status === "IN_PROGRESS"
@@ -728,6 +1032,7 @@ async function dash() {
             method: "DELETE",
           });
           await load();
+          alertModal("Peserta berhasil dihapus.");
         } catch (e) {
           if (e.status === 401) return;
           error.textContent = e.message;

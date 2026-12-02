@@ -1,0 +1,24 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "quiz-welding-app",
+  "main": "worker/index.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "vars": {
+    "ADMIN_TOKEN_HOURS": "8",
+    "EXPORT_UTC_OFFSET_HOURS": "7"
+  },
+  "assets": {
+    "directory": "./frontend",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "quiz-welding",
+      "database_id": "8568964d-15f8-4208-9458-666ec918283f",
+      "migrations_dir": "migrations"
+    }
+  ]
+}

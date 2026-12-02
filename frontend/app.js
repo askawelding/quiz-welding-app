@@ -60,24 +60,101 @@ async function boot() {
 }
 
 function landing(msg) {
+  let selectedCode = "";
+  let lookupTimer;
+  let lookupSequence = 0;
   const name = el("input", {
     id: "n",
     name: "name",
-    type: "text",
-    autocomplete: "name",
+    type: "search",
     required: true,
     maxlength: 100,
-    minlength: 3,
+    placeholder: "Ketik nama untuk mencari",
+    "aria-describedby": "participant-search-help participant-search-status",
+    autocorrect: "off",
+    autocapitalize: "off",
+    spellcheck: false,
+    oninput: () => {
+      selectedCode = "";
+      dep.textContent = "Pilih nama peserta terlebih dahulu";
+      results.replaceChildren();
+      name.setCustomValidity("");
+      name.removeAttribute("aria-invalid");
+      err.hidden = true;
+      clearTimeout(lookupTimer);
+      const sequence = ++lookupSequence;
+      const query = name.value.trim();
+      if (query.length < 2) {
+        searchStatus.textContent = "Ketik minimal 2 karakter untuk mencari nama.";
+        return;
+      }
+      searchStatus.textContent = "Mencari peserta…";
+      lookupTimer = setTimeout(async () => {
+        try {
+          const response = await api(
+            "/api/participants?" + new URLSearchParams({ q: query }),
+          );
+          if (sequence !== lookupSequence) return;
+          results.replaceChildren(
+            ...response.rows.map((participant) =>
+              el(
+                "li",
+                {},
+                el(
+                  "button",
+                  {
+                    class: "participant-option",
+                    type: "button",
+                    onclick: () => {
+                      selectedCode = participant.participant_code;
+                      name.value = participant.name_original;
+                      dep.textContent = participant.department;
+                      results.replaceChildren();
+                      searchStatus.textContent = `Peserta dipilih · ${participant.participant_code}`;
+                      name.setCustomValidity("");
+                      name.removeAttribute("aria-invalid");
+                    },
+                  },
+                  el("span", {}, participant.name_original),
+                  el(
+                    "small",
+                    {},
+                    `${participant.department} · ${participant.participant_code}`,
+                  ),
+                ),
+              ),
+            ),
+          );
+          searchStatus.textContent = response.rows.length
+            ? `${response.rows.length} nama ditemukan. Pilih nama yang sesuai.`
+            : "Nama tidak ditemukan. Hubungi administrator untuk menambahkan peserta.";
+        } catch (error) {
+          if (sequence !== lookupSequence) return;
+          searchStatus.textContent = error.message;
+          results.replaceChildren();
+        }
+      }, 200);
+    },
   });
-  const dep = el("input", {
-    id: "d",
-    name: "department",
-    type: "text",
-    required: true,
-    maxlength: 100,
-    minlength: 2,
-    placeholder: "mis. Welding",
+  const dep = el(
+    "output",
+    {
+      id: "d",
+      class: "participant-department-value",
+      "aria-label": "Departemen peserta yang dipilih",
+      "aria-live": "polite",
+    },
+    "Belum dipilih",
+  );
+  const results = el("ul", {
+    class: "participant-results",
+    "aria-label": "Hasil pencarian peserta",
   });
+  const searchStatus = el(
+    "p",
+    { class: "small muted participant-search-status", id: "participant-search-status", role: "status", "aria-live": "polite" },
+    "Ketik minimal 2 karakter untuk mencari nama.",
+  );
   const err = el("div", { class: "err", role: "alert", hidden: !msg }, msg);
   const btn = el("button", { type: "submit" }, "Mulai Evaluasi");
   const form = el(
@@ -85,12 +162,18 @@ function landing(msg) {
     {
       onsubmit: async (ev) => {
         ev.preventDefault();
+        if (!selectedCode) {
+          name.setCustomValidity("Pilih nama dari daftar peserta yang terdaftar.");
+          name.setAttribute("aria-invalid", "true");
+          name.reportValidity();
+          return;
+        }
         btn.disabled = true;
         err.hidden = true;
         try {
           const r = await api("/api/start", {
             method: "POST",
-            body: { name: name.value, department: dep.value },
+            body: { participant_code: selectedCode },
           });
           localStorage.setItem(KEY, r.token);
           boot();
@@ -105,11 +188,26 @@ function landing(msg) {
     },
     el("p", { class: "eyebrow" }, "DATA PESERTA"),
     el("h1", { id: "evaluation-form-title" }, "Mulai evaluasi"),
-    el("p", { class: "muted" }, "Isi nama dan departemen untuk memulai."),
-    el("label", { for: "n" }, "Nama lengkap"),
-    name,
-    el("label", { for: "d" }, "Departemen"),
-    dep,
+    el("p", { class: "muted" }, "Cari dan pilih nama peserta yang terdaftar."),
+    el(
+      "search",
+      { class: "participant-search" },
+      el("label", { for: "n" }, "Nama lengkap"),
+      name,
+      el(
+        "p",
+        { class: "small muted", id: "participant-search-help" },
+        "Pilih nama dari hasil pencarian untuk mengisi departemen otomatis.",
+      ),
+      results,
+      searchStatus,
+    ),
+    el(
+      "div",
+      { class: "participant-department-display" },
+      el("span", { class: "small muted" }, "Departemen"),
+      dep,
+    ),
     err,
     el("div", { class: "form-actions" }, btn),
   );
@@ -184,7 +282,7 @@ function landing(msg) {
             "ul",
             { class: "login-features" },
             [
-              "Waktu pengerjaan 04:10 untuk 25 soal",
+              "Waktu pengerjaan 05:00 untuk 25 soal",
               "Setiap nama hanya dapat mengikuti evaluasi satu kali",
             ].map((label) =>
               el(

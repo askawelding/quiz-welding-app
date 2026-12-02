@@ -1,6 +1,6 @@
 import os, sys, time
 from datetime import datetime, timedelta
-from fastapi import Request, Response
+from fastapi import HTTPException, Request, Response
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
 os.environ["SECRET_KEY"] = "x" * 40
@@ -14,6 +14,42 @@ def test_normalize():
         == "budi santoso"
     )
     assert core.normalize_name("Budi\tSantoso") == "budi santoso"
+
+
+def test_participant_id_prefix_and_registered_start_input():
+    from pydantic import ValidationError
+
+    assert main.department_prefix("Welding") == "WD"
+    assert main.department_prefix("Quality Assurance") == "QU"
+    assert main.StartIn(participant_code="WD001")
+    try:
+        main.StartIn(name="Puji Utomo", department="Welding")
+    except ValidationError:
+        pass
+    else:
+        raise AssertionError("Start evaluasi wajib memakai ID peserta terdaftar.")
+
+
+def test_start_rejects_unknown_participant_without_registering_them():
+    class Cursor:
+        def __init__(self):
+            self.queries = []
+
+        def execute(self, query, params):
+            self.queries.append(query)
+
+        def fetchone(self):
+            return None
+
+    cursor = Cursor()
+    try:
+        main._start(cursor, "WD999")
+    except HTTPException as error:
+        assert error.status_code == 404
+    else:
+        raise AssertionError("ID peserta yang tidak terdaftar harus ditolak.")
+    assert len(cursor.queries) == 1
+    assert "INSERT INTO participants" not in cursor.queries[0]
 
 
 def test_score_all_correct_and_wrong():
@@ -95,7 +131,7 @@ def test_csrf_cookie_is_readable_and_reusable():
     assert not main.verify_csrf(request, token)
 
 
-def test_admin_delete_routes_are_registered():
+def test_admin_participant_and_attempt_routes_are_registered():
     routes = {
         (route.path, method)
         for route in main.app.routes
@@ -104,6 +140,7 @@ def test_admin_delete_routes_are_registered():
     }
     assert ("/api/admin/attempts/{attempt_id}", "DELETE") in routes
     assert ("/api/admin/participants/{participant_id}", "DELETE") in routes
+    assert ("/api/admin/participants/{participant_id}", "PUT") in routes
 
 
 def test_admin_password_change_route_and_minimum_length():

@@ -66,6 +66,18 @@ header.top img {
   width: 40px;
   height: 40px;
 }
+header.top .brand-identity {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 12px;
+}
+header.top .brand-identity img {
+  flex: none;
+}
+header.top .brand-identity > div {
+  min-width: 0;
+}
 header.top b {
   font-size: 15px;
 }
@@ -192,6 +204,67 @@ button.sm {
   display: flex;
   justify-content: flex-start;
   margin-block-start: 1.25rem;
+}
+.participant-search-status {
+  min-height: 1.5em;
+  margin-block: 8px 0;
+}
+.participant-search,
+.roster-search {
+  display: block;
+}
+.participant-search input {
+  min-height: 48px;
+  font-size: max(1rem, 1em);
+}
+.participant-department-display {
+  display: grid;
+  gap: 3px;
+  margin-block-start: 16px;
+  padding: 10px 14px;
+  border-inline-start: 3px solid var(--brand);
+  border-radius: 0 10px 10px 0;
+  background: rgba(255, 255, 255, 0.46);
+}
+.participant-department-display > span {
+  font-weight: 600;
+}
+.participant-department-value {
+  min-height: 1.5em;
+  color: var(--ink);
+  font-size: 1rem;
+  font-weight: 650;
+}
+.participant-results {
+  display: grid;
+  gap: 6px;
+  max-height: 240px;
+  overflow: auto;
+  margin: 8px 0 0;
+  padding: 6px;
+  list-style: none;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fff;
+}
+.participant-option {
+  display: flex;
+  width: 100%;
+  min-height: 52px;
+  justify-content: space-between;
+  gap: 12px;
+  padding-inline: 12px;
+  background: var(--surface-subtle);
+  color: var(--ink);
+  text-align: left;
+}
+.participant-option small {
+  color: var(--muted);
+  font-size: 13px;
+}
+input[readonly] {
+  background: var(--surface-subtle);
+  color: var(--muted);
 }
 
 /* Quiz */
@@ -529,6 +602,9 @@ th {
   width: 42px;
   height: 42px;
 }
+.admin-body header.top .brand-identity {
+  flex: 1 1 auto;
+}
 .top-actions {
   margin-inline-start: auto;
 }
@@ -607,6 +683,67 @@ th {
   background: #fff;
   padding: 22px;
   box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
+}
+.participant-roster-panel {
+  margin-block-end: 20px;
+}
+.participant-import-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 8px 16px;
+  width: 100%;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.4);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+.participant-file-field {
+  min-width: 0;
+}
+.participant-file-field label {
+  margin: 0 0 6px;
+}
+.participant-import-form input[type="file"] {
+  width: 100%;
+  min-width: 0;
+  min-height: 48px;
+  padding: 8px;
+}
+.participant-import-actions {
+  display: flex;
+  align-items: end;
+}
+.participant-import-button {
+  min-width: 150px;
+}
+.participant-import-hint,
+.participant-import-form .err {
+  grid-column: 1 / -1;
+  margin-block: 0;
+}
+.roster-list-title {
+  margin-block: 22px 4px;
+}
+.roster-tools {
+  grid-template-columns: minmax(220px, 400px);
+  margin-block: 10px;
+}
+.roster-table {
+  min-width: 760px;
+}
+
+@media (max-width: 520px) {
+  .participant-import-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .participant-import-actions,
+  .participant-import-button {
+    width: 100%;
+  }
 }
 .section-head {
   display: flex;
@@ -699,6 +836,15 @@ th {
   .admin-body header.top {
     flex-wrap: wrap;
     padding-inline: 20px;
+  }
+
+  .admin-body header.top .brand-identity,
+  .admin-body header.top .top-actions {
+    flex: 1 0 100%;
+  }
+
+  .admin-body header.top .top-actions {
+    margin-inline-start: 0;
   }
 
   .admin-header-actions {
@@ -865,6 +1011,15 @@ body.glass-theme select {
   margin-inline: auto;
   padding: clamp(24px, 5vw, 64px);
 }
+.admin-login-layout:not(.evaluation-layout) {
+  grid-template-areas:
+    "story login";
+  grid-template-rows: minmax(0, 1fr);
+  row-gap: 0;
+}
+.admin-login-mobile-header {
+  display: none;
+}
 .evaluation-layout {
   grid-template-columns: minmax(340px, 0.82fr) minmax(0, 1fr);
 }
@@ -909,8 +1064,15 @@ body.glass-theme select {
   background: #fff7ed;
   color: #9a3412;
 }
+.admin-login-layout:not(.evaluation-layout) .login-story {
+  grid-area: story;
+  align-self: center;
+}
 .login-story {
   max-width: 540px;
+}
+.admin-login-layout:not(.evaluation-layout) .login-story > .login-brand {
+  margin-block-end: clamp(24px, 4dvh, 36px);
 }
 .login-brand {
   display: inline-flex;
@@ -981,6 +1143,8 @@ body.glass-theme select {
   box-shadow: 0 0 0 5px rgba(247, 147, 30, 0.14);
 }
 .admin-login-wrap {
+  grid-area: login;
+  align-self: center;
   display: grid;
   align-content: center;
   gap: 14px;
@@ -1295,6 +1459,22 @@ body.glass-theme dialog {
     padding: 20px 16px 40px;
   }
 
+  .admin-login-layout:not(.evaluation-layout) {
+    grid-template-areas:
+      "login"
+      "story";
+    grid-template-rows: auto 1fr;
+    align-items: stretch;
+  }
+
+  .admin-login-layout:not(.evaluation-layout) .login-story {
+    align-self: start;
+  }
+
+  .admin-login-layout:not(.evaluation-layout) .login-story > .login-brand {
+    display: none;
+  }
+
   .evaluation-form-wrap {
     max-width: 520px;
     margin-inline: auto;
@@ -1307,9 +1487,60 @@ body.glass-theme dialog {
   }
 
   .admin-login-wrap {
-    order: -1;
+    align-self: start;
     max-width: 520px;
     margin-inline: auto;
+  }
+
+  .admin-login-mobile-header {
+    display: grid;
+    grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.05fr);
+    align-items: center;
+    gap: 8px;
+  }
+
+  .admin-login-mobile-header > .top-link {
+    justify-self: start;
+    max-inline-size: 100%;
+    padding-inline: 8px;
+    text-align: center;
+  }
+
+  .admin-login-mobile-header .login-brand {
+    display: flex;
+    min-inline-size: 0;
+    align-items: center;
+    justify-self: end;
+    flex-direction: row-reverse;
+    gap: 8px;
+    margin: 0;
+    text-align: end;
+  }
+
+  .admin-login-mobile-header .login-brand > span {
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .admin-login-mobile-header .login-brand b {
+    font-size: 14px;
+  }
+
+  .admin-login-mobile-header .login-brand small {
+    font-size: 10px;
+    line-height: 1.2;
+  }
+
+  .admin-login-mobile-header .login-logo {
+    width: 44px;
+    height: 44px;
+    flex: none;
+    padding: 6px;
+    border-radius: 14px;
+  }
+
+  .admin-login-wrap > .login-back {
+    display: none;
   }
 
   .login-back {

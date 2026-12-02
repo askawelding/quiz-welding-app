@@ -27,10 +27,18 @@ function getCsrfToken() {
   const m = document.cookie.match(/(?:^|; )csrf_token=([^;]*)/);
   return m ? decodeURIComponent(m[1]) : null;
 }
-export async function api(path, { method = "GET", body, token, raw, admin = false } = {}) {
+export async function api(
+  path,
+  { method = "GET", body, rawBody, contentType, token, raw, admin = false } = {},
+) {
   let res;
+  const hasBody = body !== undefined || rawBody !== undefined;
   const headers = {
-    ...(body ? { "Content-Type": "application/json" } : {}),
+    ...(hasBody && contentType
+      ? { "Content-Type": contentType }
+      : hasBody && rawBody === undefined
+        ? { "Content-Type": "application/json" }
+        : {}),
     ...(token ? { Authorization: "Bearer " + token } : {}),
   };
   if (admin && (method === "POST" || method === "PUT" || method === "DELETE")) {
@@ -41,7 +49,11 @@ export async function api(path, { method = "GET", body, token, raw, admin = fals
     res = await fetch(path, {
       method,
       headers,
-      body: body ? JSON.stringify(body) : undefined,
+      body: rawBody !== undefined
+        ? rawBody
+        : body !== undefined
+          ? JSON.stringify(body)
+          : undefined,
     });
   } catch {
     throw new ApiError(0, "Tidak ada koneksi ke server.");
@@ -71,15 +83,19 @@ export const brand = (sub, action = null) =>
   el(
     "header",
     { class: "top" },
-    el("img", { src: "/icon.svg", alt: "" }),
     el(
       "div",
-      {},
-      el("b", {}, "Welding Department"),
+      { class: "brand-identity" },
+      el("img", { src: "/icon.svg", alt: "" }),
       el(
-        "span",
+        "div",
         {},
-        `PT. Auto Aska Indonesia${sub ? ` · ${sub}` : ""}`,
+        el("b", {}, "Welding Department"),
+        el(
+          "span",
+          {},
+          `PT. Auto Aska Indonesia${sub ? ` · ${sub}` : ""}`,
+        ),
       ),
     ),
     action ? el("div", { class: "top-actions" }, action) : null,

@@ -1,0 +1,19 @@
+{
+  "name": "quiz-welding-worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:local": "wrangler d1 migrations apply quiz-welding --local",
+    "db:remote": "wrangler d1 migrations apply quiz-welding --remote",
+    "admin:create": "node scripts/create_d1_admin.mjs",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "fflate": "^0.8.2"
+  },
+  "devDependencies": {
+    "wrangler": "^4.54.0"
+  }
+}
