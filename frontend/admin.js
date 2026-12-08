@@ -178,7 +178,7 @@ function login(msg) {
   );
 }
 
-const st = { q: "", department: "", status: "", sort: "date_desc", page: 1 };
+const st = { q: "", department: "", status: "", sort: "date_desc", page: 1, showHidden: true, rosterPage: 1 };
 async function dash() {
   const body = el("div", { class: "admin-data" }),
     kp = el("div", {
@@ -225,6 +225,107 @@ async function dash() {
     { type: "submit", class: "participant-import-button" },
     "Import peserta",
   );
+  // Manual participant add button
+  const addParticipantBtn = el(
+    "button",
+    { type: "button", class: "sm ghost", disabled: true, title: "Coming Soon" },
+    "Tambah peserta manual (Coming Soon)",
+  );
+
+  async function openAddParticipantModal() {
+    const nameInput = el("input", {
+      id: "participant-add-name",
+      name: "name",
+      type: "text",
+      minlength: 3,
+      maxlength: 100,
+      required: true,
+      autocomplete: "name",
+      placeholder: "Nama lengkap",
+    });
+    const deptSelect = el("select", {
+      id: "participant-add-department",
+      name: "department",
+      required: true,
+      aria_label: "Pilih departemen",
+    });
+    const addError = el("p", { class: "err", role: "alert", hidden: true });
+    const addSubmit = el("button", { type: "submit" }, "Tambah peserta");
+    const addDialog = el(
+      "dialog",
+      {
+        class: "app-dialog participant-add-dialog",
+        "aria-labelledby": "participant-add-title",
+      },
+      el("h1", { id: "participant-add-title" }, "Tambah peserta baru"),
+      el(
+        "form",
+        {
+          class: "participant-add-form",
+          "aria-labelledby": "participant-add-title",
+          onsubmit: async (event) => {
+            event.preventDefault();
+            addError.hidden = true;
+            addSubmit.disabled = true;
+            try {
+              const result = await call("/api/admin/participants", {
+                method: "POST",
+                body: {
+                  name: nameInput.value,
+                  department: deptSelect.value,
+                },
+              });
+              addDialog.close();
+              await load();
+              alertModal(`Peserta "${result.name}" ditambahkan dengan ID ${result.participant_code}.`);
+            } catch (e) {
+              if (e.status === 401 || e.status === 403) return;
+              addError.textContent = e.message;
+              addError.hidden = false;
+              if (e.status === 409) nameInput.focus();
+            } finally {
+              addSubmit.disabled = false;
+            }
+          },
+        },
+        el("label", { for: nameInput.id }, "Nama lengkap"),
+        nameInput,
+        el("label", { for: deptSelect.id }, "Departemen"),
+        deptSelect,
+        addError,
+        el(
+          "div",
+          { class: "dialog-actions" },
+          el(
+            "button",
+            { class: "ghost", type: "button", onclick: () => addDialog.close() },
+            "Batal",
+          ),
+          addSubmit,
+        ),
+      ),
+    );
+    document.body.append(addDialog);
+    addDialog.showModal();
+    document.addEventListener("keydown", function escHandler(e) {
+      if (e.key === "Escape") {
+        addDialog.close();
+        addDialog.remove();
+        document.removeEventListener("keydown", escHandler);
+      }
+    });
+    // Load departments for select
+    try {
+      const s = await call("/api/admin/summary");
+      s.departments.forEach((d) =>
+        deptSelect.append(el("option", { value: d, selected: d }, d)),
+      );
+    } catch (e) {
+      addError.textContent = "Gagal memuat departemen.";
+      addError.hidden = false;
+    }
+  }
+
   const importForm = el(
     "form",
     {
@@ -345,6 +446,246 @@ async function dash() {
     },
     "Unduh Excel",
   );
+
+  // Settings panel elements
+  const settingsError = el("p", { class: "err", role: "alert", hidden: true });
+  const timerInput = el("input", {
+    type: "number",
+    id: "timer-input",
+    min: 1,
+    max: 60,
+    step: 1,
+    placeholder: "5",
+    "aria-label": "Batas waktu evaluasi (menit)",
+  });
+  const timerLabel = el("label", { for: "timer-input" }, "Timer evaluasi (menit):");
+  const timerHelp = el(
+    "p",
+    { class: "small muted" },
+    "Default: 5 menit. Ubah hanya terapkan untuk percobaan baru.",
+  );
+  // Pause toggle switch (like Tampilkan Tersembunyi)
+  const pauseToggleCheckbox = el("input", {
+    type: "checkbox",
+    id: "pause-toggle",
+    "aria-label": "Pause evaluasi",
+  });
+  const pauseToggleSlider = el("span", { class: "pause-toggle-slider" });
+  const pauseToggleSwitch = el("label", { class: "pause-toggle-switch", for: "pause-toggle" }, pauseToggleCheckbox, pauseToggleSlider);
+  const pauseToggleLabel = el("span", { class: "pause-toggle-label" }, "Pause evaluasi");
+  const pauseToggle = el("div", { class: "pause-toggle-field" }, pauseToggleLabel, pauseToggleSwitch);
+
+  pauseToggleCheckbox.onchange = async () => {
+    try {
+      const result = await call("/api/admin/quiz/toggle-pause", { method: "POST" });
+      pauseToggleCheckbox.checked = result.quiz_paused;
+      pauseToggleLabel.textContent = result.quiz_paused ? "Pause aktif" : "Pause evaluasi";
+      alertModal(result.quiz_paused ? "Evaluasi dimuaskan." : "Evaluasi dilanjutkan.");
+    } catch (e) {
+      pauseToggleCheckbox.checked = !pauseToggleCheckbox.checked;
+      alertModal(`Gagal: ${e.message}`);
+    }
+  };
+
+  // Quiz management panel elements
+  const quizList = el("div", { class: "quiz-list" });
+  const quizCreateBtn = el("button", {
+    type: "button",
+    class: "sm ghost",
+    disabled: true,
+    title: "Coming Soon",
+  }, "Buat ujian baru (Coming Soon)");
+
+  function openCreateQuizModal() {
+    const quizNameInput = el("input", {
+      id: "quiz-name",
+      name: "name",
+      type: "text",
+      minlength: 1,
+      maxlength: 100,
+      required: true,
+      placeholder: "Nama ujian",
+    });
+    const quizError = el("p", { class: "err", role: "alert", hidden: true });
+    const quizSubmit = el("button", { type: "submit" }, "Buat");
+    const quizDialog = el(
+      "dialog",
+      {
+        class: "app-dialog quiz-create-dialog",
+        "aria-labelledby": "quiz-create-title",
+      },
+      el("h1", { id: "quiz-create-title" }, "Buat ujian baru"),
+      el(
+        "form",
+        {
+          class: "quiz-create-form",
+          "aria-labelledby": "quiz-create-title",
+          onsubmit: async (event) => {
+            event.preventDefault();
+            quizError.hidden = true;
+            quizSubmit.disabled = true;
+            try {
+              const result = await call("/api/admin/quizzes", {
+                method: "POST",
+                body: { name: quizNameInput.value },
+              });
+              quizDialog.close();
+              await loadQuizzes();
+              alertModal(`Ujian "${result.name}" dibuat.`);
+            } catch (e) {
+              quizError.textContent = e.message;
+              quizError.hidden = false;
+            } finally {
+              quizSubmit.disabled = false;
+            }
+          },
+        },
+        el("label", { for: quizNameInput.id }, "Nama ujian"),
+        quizNameInput,
+        quizError,
+        el(
+          "div",
+          { class: "dialog-actions" },
+          el(
+            "button",
+            { class: "ghost", type: "button", onclick: () => quizDialog.close() },
+            "Batal",
+          ),
+          quizSubmit,
+        ),
+      ),
+    );
+    document.body.append(quizDialog);
+    quizDialog.showModal();
+  }
+
+  async function loadQuizzes() {
+    try {
+      const result = await call("/api/admin/quizzes");
+      quizList.replaceChildren(
+        ...result.quizzes.map((q) => {
+          const isActive = q.is_active;
+          return el(
+            "div",
+            { class: "quiz-item", "aria-label": `Ujian: ${q.name}` },
+            el("span", {}, q.name),
+            el("span", { class: "small muted" }, `(${q.question_count} soal)`),
+            el(
+              "div",
+              { class: "quiz-actions" },
+              el(
+                "button",
+                {
+                  class: `sm ${isActive ? "danger" : "ghost"}`,
+                  type: "button",
+                  disabled: true,
+                  title: "Coming Soon",
+                },
+                isActive ? "Matikan" : "Aktifkan",
+              ),
+              el(
+                "button",
+                {
+                  class: "sm ghost",
+                  type: "button",
+                  disabled: true,
+                  title: "Coming Soon",
+                },
+                "Import soal (Coming Soon)",
+              ),
+              el(
+                "button",
+                {
+                  class: "sm ghost",
+                  type: "button",
+                  disabled: true,
+                  title: "Coming Soon",
+                },
+                "Hapus (Coming Soon)",
+              ),
+            ),
+          );
+        }),
+      );
+    } catch (e) {
+      quizList.textContent = "Gagal memuat ujian.";
+    }
+  }
+
+  async function toggleQuizActive(quizId, activate) {
+    try {
+      await call(`/api/admin/quizzes/${quizId}`, {
+        method: "PUT",
+        body: { is_active: activate },
+      });
+      await load();
+      await loadQuizzes();
+    } catch (e) {
+      alertModal(`Gagal: ${e.message}`);
+    }
+  }
+
+  async function deleteQuiz(quizId) {
+    confirmModal({
+      title: "Hapus ujian?",
+      message: "Hapus ujian ini bersama semua soalnya. Tindakan ini permanen.",
+      confirmLabel: "Hapus",
+      intent: "danger",
+    }, async () => {
+      try {
+        await call(`/api/admin/quizzes/${quizId}`, { method: "DELETE" });
+        await load();
+        await loadQuizzes();
+      } catch (e) {
+        alertModal(`Gagal: ${e.message}`);
+      }
+    });
+  }
+
+  function importQuizQuestions(quizId) {
+    const fileInput = el("input", {
+      type: "file",
+      accept: ".txt,.docx",
+      "aria-label": "Pilih file soal",
+    });
+    const importError = el("p", { class: "err", role: "alert", hidden: true });
+
+    fileInput.onchange = async () => {
+      importError.hidden = true;
+      const file = fileInput.files?.[0];
+      if (!file) return;
+      try {
+        await call(`/api/admin/quizzes/${quizId}/import`, {
+          method: "POST",
+          rawBody: file,
+          contentType: file.type,
+        });
+        await loadQuizzes();
+        alertModal("Soal berhasil diimpor.");
+      } catch (e) {
+        importError.textContent = e.message;
+        importError.hidden = false;
+      } finally {
+        fileInput.value = "";
+      }
+    };
+
+    fileInput.click();
+  }
+
+  async function importQuizQuestionsFinish(quizId, file) {
+    try {
+      await call(`/api/admin/quizzes/${quizId}/import`, {
+        method: "POST",
+        rawBody: file,
+        contentType: file.type,
+      });
+      await loadQuizzes();
+      alertModal("Soal berhasil diimpor.");
+    } catch (e) {
+      alertModal(`Gagal: ${e.message}`);
+    }
+  }
   const openPasswordDialog = () => {
     const currentPassword = el("input", {
       id: "admin-current-password",
@@ -495,6 +836,47 @@ async function dash() {
     },
     "Ubah password",
   );
+
+  async function loadSettings() {
+    try {
+      const s = await call("/api/admin/settings");
+      const ms = Number(s.settings.time_limit_ms) || 300000;
+      timerInput.value = Math.round(ms / 60000); // convert ms to minutes
+      const paused = s.settings.quiz_paused === "true";
+      pauseToggleCheckbox.checked = paused;
+      pauseToggleLabel.textContent = paused ? "Pause aktif" : "Pause evaluasi";
+    } catch (e) {
+      settingsError.textContent = "Gagal memuat pengaturan.";
+      settingsError.hidden = false;
+    }
+  }
+
+  async function saveSettings() {
+    try {
+      const minutes = Number(timerInput.value) || 5;
+      const ms = minutes * 60000; // convert minutes to ms
+      await call("/api/admin/settings", {
+        method: "PUT",
+        body: { key: "time_limit_ms", value: String(ms) },
+      });
+      alertModal("Pengaturan disimpan.");
+    } catch (e) {
+      alertModal(`Gagal: ${e.message}`);
+    }
+  }
+  const settingsHandler = el(
+    "button",
+    {
+      type: "button",
+      class: "sm ghost",
+      onclick: saveSettings,
+    },
+    "Simpan pengaturan",
+  );
+
+  loadSettings();
+  await loadQuizzes();
+
   const logout = el(
     "button",
     {
@@ -532,74 +914,12 @@ async function dash() {
         ),
       ),
       kp,
+
+      // Hasil Peserta - AT TOP
       el(
         "section",
         {
-          class: "admin-panel participant-roster-panel",
-          "aria-labelledby": "participant-import-title",
-        },
-        el(
-          "div",
-          { class: "section-head" },
-          el(
-            "div",
-            {},
-            el("h2", { id: "participant-import-title" }, "Daftar peserta"),
-            el(
-              "p",
-              { class: "muted" },
-              "Hanya peserta di daftar ini yang dapat memulai evaluasi.",
-            ),
-          ),
-        ),
-        importForm,
-        el("h3", { class: "roster-list-title" }, "Peserta terdaftar"),
-        el(
-          "div",
-          { class: "tools admin-tools roster-tools" },
-          el(
-            "search",
-            { class: "roster-search" },
-            field("Cari peserta", rosterSearch),
-          ),
-        ),
-        rosterCount,
-        el(
-          "div",
-          {
-            class: "tbl admin-table-region",
-            role: "region",
-            "aria-label": "Daftar peserta terdaftar",
-            tabindex: 0,
-          },
-          el(
-            "table",
-            { class: "admin-table roster-table" },
-            el(
-              "caption",
-              { class: "visually-hidden" },
-              "Peserta terdaftar beserta ID, nama, departemen, dan aksi.",
-            ),
-            el(
-              "thead",
-              {},
-              el(
-                "tr",
-                {},
-                ["ID", "Nama", "Departemen", "Aksi"].map((heading) =>
-                  el("th", { scope: "col" }, heading),
-                ),
-              ),
-            ),
-            rosterBody,
-          ),
-        ),
-      ),
-      el(
-        "section",
-        {
-          class: "admin-panel",
-          id: "attempts",
+          class: "admin-panel attempts-panel",
           "aria-labelledby": "attempts-title",
         },
         el(
@@ -608,7 +928,7 @@ async function dash() {
           el(
             "div",
             {},
-            el("h2", { id: "attempts-title" }, "Hasil peserta"),
+            el("h2", { id: "attempts-title" }, "Hasil Peserta"),
             el(
               "p",
               { class: "muted" },
@@ -643,6 +963,162 @@ async function dash() {
         ),
         error,
         body,
+      ),
+
+      // Settings & Quiz Management - SIDE BY SIDE
+      el(
+        "div",
+        { class: "admin-grid-two" },
+        // Settings Panel (Left)
+        el(
+          "section",
+          {
+            class: "admin-panel settings-panel",
+            "aria-labelledby": "settings-title",
+          },
+          el("h2", { id: "settings-title" }, "Pengaturan"),
+          el("div", { class: "settings-row" }, timerLabel, timerInput, settingsHandler),
+          timerHelp,
+          el("div", { class: "settings-row" }, pauseToggle),
+          settingsError,
+        ),
+        // Quiz Management Panel (Right)
+        el(
+          "section",
+          {
+            class: "admin-panel quiz-panel",
+            "aria-labelledby": "quiz-title",
+          },
+          el("h2", { id: "quiz-title" }, "Manajemen Ujian"),
+          el(
+            "div",
+            { class: "quiz-header-actions" },
+            addParticipantBtn,
+            quizCreateBtn,
+          ),
+          quizList,
+        ),
+      ),
+
+      // Daftar Peserta - BELOW
+      el(
+        "section",
+        {
+          class: "admin-panel participant-roster-panel",
+          "aria-labelledby": "participant-import-title",
+        },
+        el(
+          "div",
+          { class: "section-head" },
+          el(
+            "div",
+            {},
+            el("h2", { id: "participant-import-title" }, "Daftar Peserta"),
+            el(
+              "p",
+              { class: "muted" },
+              "Hanya peserta di daftar ini yang dapat memulai evaluasi.",
+            ),
+          ),
+        ),
+        importForm,
+        el("h3", { class: "roster-list-title" }, "Peserta terdaftar"),
+        el(
+          "div",
+          { class: "tools admin-tools roster-tools" },
+          el(
+            "search",
+            { class: "roster-search" },
+            field("Cari peserta", rosterSearch),
+          ),
+          el(
+            "label",
+            { class: "filter-field toggle-field" },
+            el("span", { class: "toggle-label" }, "Tampilkan tersembunyi"),
+            el("label", { class: "toggle-switch" },
+              el("input", {
+                type: "checkbox",
+                checked: st.showHidden,
+                onchange: (e) => {
+                  st.showHidden = e.target.checked;
+                  loadRoster();
+                },
+                "aria-label": "Tampilkan peserta tersembunyi",
+              }),
+              el("span", { class: "toggle-slider" })
+            ),
+          ),
+        ),
+        rosterCount,
+        el(
+          "div",
+          {
+            class: "tbl admin-table-region",
+            role: "region",
+            "aria-label": "Daftar peserta terdaftar",
+            tabindex: 0,
+          },
+          el(
+            "table",
+            { class: "admin-table roster-table" },
+            el(
+              "caption",
+              { class: "visually-hidden" },
+              "Peserta terdaftar beserta ID, nama, departemen, status tersembunyi, dan aksi.",
+            ),
+            el(
+              "thead",
+              {},
+              el(
+                "tr",
+                {},
+                ["ID", "Nama", "Departemen", "Tersembunyi", "Aksi"].map((heading) =>
+                  el("th", { scope: "col" }, heading),
+                ),
+              ),
+            ),
+            rosterBody,
+          ),
+        ),
+        el(
+          "div",
+          { class: "pager" },
+          el(
+            "span",
+            { class: "small muted", id: "roster-pager-info" },
+            "Memuat...",
+          ),
+          el(
+            "button",
+            {
+              class: "sm ghost",
+              type: "button",
+              id: "roster-prev",
+              disabled: true,
+              onclick: () => {
+                if (st.rosterPage > 1) {
+                  st.rosterPage--;
+                  loadRoster();
+                }
+              },
+            },
+            "Sebelumnya",
+          ),
+          el(
+            "button",
+            {
+              class: "sm ghost",
+              type: "button",
+              id: "roster-next",
+              disabled: true,
+              onclick: () => {
+                st.rosterPage++;
+                loadRoster();
+              },
+            },
+            "Berikutnya",
+          ),
+        ),
       ),
     ),
   );
@@ -832,11 +1308,21 @@ async function dash() {
   async function loadRoster() {
     rosterError.hidden = true;
     try {
-      const params = new URLSearchParams({ q: rosterQuery });
+      const params = new URLSearchParams({ 
+        q: rosterQuery, 
+        page: st.rosterPage, 
+        size: 50,
+        show_hidden: st.showHidden ? "true" : "false"
+      });
       const roster = await call("/api/admin/participants?" + params);
+      const totalPages = Math.max(1, Math.ceil(roster.total / 50));
       rosterCount.textContent = roster.total > roster.rows.length
         ? `Menampilkan ${roster.rows.length} dari ${roster.total} peserta.`
         : `${roster.total} peserta terdaftar.`;
+      document.getElementById("roster-pager-info").textContent = 
+        `Halaman ${st.rosterPage} dari ${totalPages} · ${roster.total} data`;
+      document.getElementById("roster-prev").disabled = st.rosterPage <= 1;
+      document.getElementById("roster-next").disabled = st.rosterPage >= totalPages;
       rosterBody.replaceChildren(
         ...(
           roster.rows.length
@@ -847,6 +1333,7 @@ async function dash() {
                     el("td", {}, participant.participant_code),
                     el("td", {}, participant.name_original),
                     el("td", {}, participant.department),
+                    el("td", {}, participant.is_hidden ? "Ya" : "Tidak"),
                     el(
                       "td",
                       {},
@@ -875,7 +1362,7 @@ async function dash() {
                     ),
                 ),
               )
-            : [el("tr", {}, el("td", { colspan: 4 }, "Belum ada peserta terdaftar."))]
+            : [el("tr", {}, el("td", { colspan: 5 }, "Belum ada peserta terdaftar."))]
         ),
       );
     } catch (e) {
@@ -903,6 +1390,12 @@ async function dash() {
       maxlength: 100,
       required: true,
       value: participant.department,
+    });
+    const hiddenCheckbox = el("input", {
+      id: "participant-edit-hidden",
+      name: "is_hidden",
+      type: "checkbox",
+      checked: participant.is_hidden,
     });
     const editError = el("p", { class: "err", role: "alert", hidden: true });
     const save = el("button", { type: "submit" }, "Simpan perubahan");
@@ -935,6 +1428,7 @@ async function dash() {
                 body: {
                   name: nameInput.value,
                   department: departmentInput.value,
+                  is_hidden: hiddenCheckbox.checked,
                 },
               });
               dialog.close();
@@ -954,6 +1448,12 @@ async function dash() {
         nameInput,
         el("label", { for: departmentInput.id }, "Departemen"),
         departmentInput,
+        el(
+          "label",
+          { class: "filter-field" },
+          el("span", {}, "Sembunyikan dari daftar"),
+          hiddenCheckbox,
+        ),
         editError,
         el(
           "div",

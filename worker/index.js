@@ -1,17 +1,75 @@
-import questions from "../backend/data/questions.json" with { type: "json" };
-import rawAnswerKey from "../backend/data/answer_key.json" with { type: "json" };
 import {
   createWorkbook,
   parseParticipantWorkbook,
   ParticipantWorkbookError,
 } from "./xlsx.js";
 
-const questionIds = questions.map((question) => question.id);
-const answerKey = Object.fromEntries(
+// Default questions loaded at build time (fallback, can be overridden by DB)
+import questions from "../backend/data/questions.json" with { type: "json" };
+import rawAnswerKey from "../backend/data/answer_key.json" with { type: "json" };
+const defaultQuestionIds = questions.map((question) => question.id);
+const defaultAnswerKey = Object.fromEntries(
   Object.entries(rawAnswerKey).map(([id, answer]) => [Number(id), answer]),
 );
-const questionById = new Map(questions.map((question) => [question.id, question]));
-const TIME_LIMIT_MS = 5 * 60 * 1000;
+const defaultQuestionById = new Map(questions.map((question) => [question.id, question]));
+
+// Runtime-loaded questions (loaded from DB on first request or when active exam changes)
+let ACTIVE_QUESTIONS = null;
+let ACTIVE_QUESTION_IDS = defaultQuestionIds;
+let ACTIVE_ANSWER_KEY = defaultAnswerKey;
+let ACTIVE_QUESTION_BY_ID = defaultQuestionById;
+
+async function loadActiveQuestions(env) {
+  const setId = await getSetting(env, 'active_question_set_id');
+  const result = await env.DB.prepare(
+    `SELECT question_id, text, options, answer
+     FROM question_questions
+     WHERE set_id = ?
+     ORDER BY question_id`
+  ).bind(Number(setId) || 1).all();
+
+  if (result.results.length === 0) {
+    // Fallback to default questions if DB empty
+    ACTIVE_QUESTION_IDS = defaultQuestionIds;
+    ACTIVE_ANSWER_KEY = defaultAnswerKey;
+    ACTIVE_QUESTION_BY_ID = defaultQuestionById;
+    return;
+  }
+
+  const ids = result.results.map(r => r.question_id);
+  const answers = {};
+  const byId = new Map();
+  const texts = {};
+  const options = {};
+
+  for (const r of result.results) {
+    answers[r.question_id] = r.answer;
+    texts[r.question_id] = r.text;
+    const parsedOptions = JSON.parse(r.options);
+    options[r.question_id] = parsedOptions;
+    byId.set(r.question_id, { id: r.question_id, text: r.text, options: parsedOptions, answer: r.answer });
+  }
+
+  ACTIVE_QUESTION_IDS = ids;
+  ACTIVE_ANSWER_KEY = answers;
+  ACTIVE_QUESTION_BY_ID = byId;
+}
+
+// Settings functions
+async function getSetting(env, key) {
+  const row = await env.DB.prepare('SELECT value FROM quiz_settings WHERE key = ?')
+    .bind(key).first();
+  return row?.value;
+}
+
+async function setSetting(env, key, value) {
+  await env.DB.prepare(`
+    INSERT INTO quiz_settings (key, value) VALUES (?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+  `).bind(key, value).run();
+}
+
+const DEFAULT_TIME_LIMIT_MS = 5 * 60 * 1000;
 const MSG_DONE =
   "Anda sudah pernah mengikuti evaluasi ini. Jika ingin melakukan pengulangan, silakan hubungi administrator.";
 const MSG_PROGRESS =
@@ -81,8 +139,8 @@ function timestampIso(timestamp) {
     : new Date(timestamp).toISOString();
 }
 
-function remainingTimeMs(timerStartedAt, now = Date.now()) {
-  return Math.max(0, timerStartedAt + TIME_LIMIT_MS - now);
+function remainingTimeMs(timerStartedAt, now = Date.now(), timerLimitMs = DEFAULT_TIME_LIMIT_MS) {
+  return Math.max(0, timerStartedAt + timerLimitMs - now);
 }
 
 function clientIp(request) {
@@ -307,23 +365,23 @@ async function getAttempt(request, env) {
 }
 
 async function ensureTimerStarted(attempt, env) {
-  if (attempt.timer_started_at !== null) return attempt.timer_started_at;
+  if (attempt.timer_started_at !== null) return { timerStartedAt: attempt.timer_started_at, timerLimitMs: attempt.timer_limit_ms || DEFAULT_TIME_LIMIT_MS };
   const now = Date.now();
   await env.DB.prepare(
     "UPDATE attempts SET timer_started_at = ? WHERE id = ? AND timer_started_at IS NULL",
   )
     .bind(now, attempt.id)
     .run();
-  const row = await env.DB.prepare("SELECT timer_started_at FROM attempts WHERE id = ?")
+  const row = await env.DB.prepare("SELECT timer_started_at, timer_limit_ms FROM attempts WHERE id = ?")
     .bind(attempt.id)
     .first();
-  return row.timer_started_at;
+  return { timerStartedAt: row.timer_started_at, timerLimitMs: row.timer_limit_ms || DEFAULT_TIME_LIMIT_MS };
 }
 
 async function completeAttempt(attempt, env, onlyIfExpired = false) {
-  const timerStartedAt = await ensureTimerStarted(attempt, env);
+  const { timerStartedAt, timerLimitMs } = await ensureTimerStarted(attempt, env);
   const now = Date.now();
-  const expired = remainingTimeMs(timerStartedAt, now) === 0;
+  const expired = remainingTimeMs(timerStartedAt, now, timerLimitMs) === 0;
   if (onlyIfExpired && !expired) return false;
 
   const saved = await env.DB.prepare(
@@ -335,15 +393,15 @@ async function completeAttempt(attempt, env, onlyIfExpired = false) {
     saved.results.map((row) => [row.question_id, row.answer]),
   );
   let correct = 0;
-  for (const id of questionIds) {
-    if (answers[id] === answerKey[id]) correct += 1;
+  for (const id of ACTIVE_QUESTION_IDS) {
+    if (answers[id] === ACTIVE_ANSWER_KEY[id]) correct += 1;
   }
-  const score = Math.round((correct / questions.length) * 10000) / 100;
-  const finishedAt = Math.min(now, timerStartedAt + TIME_LIMIT_MS);
-  const cases = questionIds.map(() => "WHEN ? THEN ?").join(" ");
-  const bindings = questionIds.flatMap((id) => [
+  const score = Math.round((correct / ACTIVE_QUESTION_IDS.length) * 10000) / 100;
+  const finishedAt = Math.min(now, timerStartedAt + timerLimitMs);
+  const cases = ACTIVE_QUESTION_IDS.map(() => "WHEN ? THEN ?").join(" ");
+  const bindings = ACTIVE_QUESTION_IDS.flatMap((id) => [
     id,
-    answers[id] === answerKey[id] ? 1 : 0,
+    answers[id] === ACTIVE_ANSWER_KEY[id] ? 1 : 0,
   ]);
   const statements = [];
   if (saved.results.length) {
@@ -364,10 +422,10 @@ async function completeAttempt(attempt, env, onlyIfExpired = false) {
       finishedAt,
       score,
       correct,
-      questions.length - correct,
+      ACTIVE_QUESTION_IDS.length - correct,
       attempt.id,
       onlyIfExpired ? 1 : 0,
-      TIME_LIMIT_MS,
+      timerLimitMs,
       now,
     ),
   );
@@ -382,6 +440,13 @@ async function completeAttempt(attempt, env, onlyIfExpired = false) {
 
 async function startAttempt(request, env) {
   await rateLimit(request, env, "start", 20);
+  
+  // Settings check
+  const quizPaused = (await getSetting(env, 'quiz_paused')) === 'true';
+  if (quizPaused) {
+    fail(400, 'Evaluasi sedang dalam mode maintenance.');
+  }
+
   const body = await requestJson(request);
   if (!validString(body.participant_code, 5, 20)) {
     fail(422, "Data tidak valid.");
@@ -390,17 +455,23 @@ async function startAttempt(request, env) {
   const token = encodeBase64Url(crypto.getRandomValues(new Uint8Array(32)));
   const tokenHash = await digestHex(token);
   const now = Date.now();
+
+  // Load questions
+  await loadActiveQuestions(env);
+
+  const timerLimitMs = Number(await getSetting(env, 'time_limit_ms') || DEFAULT_TIME_LIMIT_MS);
+
   const batch = await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO attempts
-       (participant_id, attempt_no, status, token_hash, started_at, timer_started_at)
-       SELECT p.id, COALESCE(MAX(a.attempt_no), 0) + 1, 'IN_PROGRESS', ?, ?, ?
+       (participant_id, attempt_no, status, token_hash, started_at, timer_started_at, timer_limit_ms)
+       SELECT p.id, COALESCE(MAX(a.attempt_no), 0) + 1, 'IN_PROGRESS', ?, ?, ?, ?
        FROM participants p LEFT JOIN attempts a ON a.participant_id = p.id
        WHERE p.participant_code = ?
          AND (p.first_attempt_available = 1 OR p.retry_allowed = 1)
        GROUP BY p.id
        RETURNING id`,
-    ).bind(tokenHash, now, now, participantCode),
+    ).bind(tokenHash, now, now, timerLimitMs, participantCode),
     env.DB.prepare(
       `UPDATE participants SET first_attempt_available = 0, retry_allowed = 0
        WHERE participant_code = ?
@@ -457,6 +528,9 @@ async function findParticipants(url, env) {
 
 async function adminParticipants(url, env) {
   const query = normalizeName(url.searchParams.get("q") || "").replace(/[%_]/g, "");
+  const page = Math.max(1, Number(url.searchParams.get("page") || 1));
+  const limit = 50;
+  const offset = (page - 1) * limit;
   const clause = query ? "WHERE name_norm LIKE ?" : "";
   const bindings = query ? [`%${query}%`] : [];
   const total = await env.DB.prepare(
@@ -465,12 +539,12 @@ async function adminParticipants(url, env) {
     .bind(...bindings)
     .first();
   const rows = await env.DB.prepare(
-    `SELECT id AS participant_id, participant_code, name_original, department
-     FROM participants ${clause} ORDER BY name_norm LIMIT 50`,
+    `SELECT id AS participant_id, participant_code, name_original, department, is_hidden
+     FROM participants ${clause} ORDER BY name_norm LIMIT ? OFFSET ?`,
   )
-    .bind(...bindings)
+    .bind(...bindings, limit, offset)
     .all();
-  return json({ total: total.total, rows: rows.results });
+  return json({ total: total.total, rows: rows.results, page, limit });
 }
 
 async function importParticipants(request, env, username) {
@@ -570,9 +644,259 @@ async function importParticipants(request, env, username) {
   });
 }
 
+// Settings handlers
+async function adminSettings(env, username) {
+  const rows = await env.DB.prepare('SELECT key, value FROM quiz_settings').all();
+  return json({ settings: Object.fromEntries(rows.results.map(r => [r.key, r.value])) });
+}
+
+async function updateSetting(request, env, username) {
+  const body = await requestJson(request);
+  if (!body.key || !body.value) fail(422, "Key and value required");
+  await setSetting(env, body.key, body.value);
+  if (body.key === 'active_question_set_id') {
+    await loadActiveQuestions(env);
+  }
+  await env.DB.prepare(
+    "INSERT INTO audit_logs (admin_username, action, detail, created_at) VALUES (?, 'UPDATE_SETTING', ?, ?)"
+  ).bind(username, `${body.key} = ${body.value}`, Date.now()).run();
+  return json({ success: true });
+}
+
+// Manual participant add
+async function addParticipant(request, env, username) {
+  const body = await requestJson(request);
+  const name = cleanDisplay(body.name || "");
+  const department = cleanDisplay(body.department || "");
+  if (name.length < 3 || name.length > 100 || department.length < 2 || department.length > 100) {
+    fail(422, "Nama (3-100 karakter) dan departemen (2-100 karakter) wajib diisi.");
+  }
+  const nameNorm = normalizeName(name);
+  const existing = await env.DB.prepare("SELECT id FROM participants WHERE name_norm = ?")
+    .bind(nameNorm).first();
+  if (existing) fail(409, "Peserta dengan nama yang sama sudah terdaftar.");
+  const current = await env.DB.prepare("SELECT participant_code FROM participants").all();
+  const sequences = new Map();
+  for (const row of current.results) {
+    const match = /^([A-Z]{2})(\d+)$/.exec(row.participant_code || "");
+    if (match) {
+      sequences.set(match[1], Math.max(sequences.get(match[1]) || 0, Number(match[2])));
+    }
+  }
+  const prefix = departmentPrefix(department);
+  const next = (sequences.get(prefix) || 0) + 1;
+  sequences.set(prefix, next);
+  const participantCode = `${prefix}${String(next).padStart(3, "0")}`;
+  await env.DB.prepare(
+    `INSERT INTO participants (participant_code, name_original, name_norm, department, created_at)
+     VALUES (?, ?, ?, ?, ?)`
+  ).bind(participantCode, name, nameNorm, department, Date.now()).run();
+  await env.DB.prepare(
+    `INSERT INTO audit_logs (admin_username, action, detail, created_at) VALUES (?, 'ADD_PARTICIPANT', ?, ?)`
+  ).bind(username, `Added ${participantCode} - ${name} (${department})`, Date.now()).run();
+  return json({ participant_code: participantCode, name, department });
+}
+
+// Pause quiz toggle
+async function togglePause(request, env, username) {
+  const current = (await getSetting(env, 'quiz_paused')) === 'true';
+  const newValue = (!current).toString();
+  await setSetting(env, 'quiz_paused', newValue);
+  await env.DB.prepare(
+    "INSERT INTO audit_logs (admin_username, action, detail, created_at) VALUES (?, 'TOGGLE_PAUSE', ?, ?)"
+  ).bind(username, `paused=${newValue}`, Date.now()).run();
+  return json({ quiz_paused: newValue === 'true' });
+}
+
+// Question set handlers
+async function adminQuizzes(env) {
+  const sets = await env.DB.prepare(
+    `SELECT qs.id, qs.name, qs.is_active,
+            (SELECT COUNT(*) FROM question_questions qq WHERE qq.set_id = qs.id) as question_count
+     FROM question_sets qs ORDER BY qs.id`
+  ).all();
+  return json({ quizzes: sets.results });
+}
+
+async function createQuiz(request, env, username) {
+  const body = await requestJson(request);
+  const name = cleanDisplay(body.name || "");
+  if (!name) fail(422, "Nama ujian wajib diisi.");
+  const result = await env.DB.prepare(
+    "INSERT INTO question_sets (name, is_active) VALUES (?, FALSE)"
+  ).bind(name).run();
+  if (!result.meta.last_row_id) fail(500, "Gagal membuat ujian.");
+  await env.DB.prepare(
+    "INSERT INTO audit_logs (admin_username, action, detail, created_at) VALUES (?, 'CREATE_QUIZ', ?, ?)"
+  ).bind(username, `Created quiz: ${name}`, Date.now()).run();
+  return json({ id: result.meta.last_row_id, name, is_active: false, question_count: 0 });
+}
+
+async function updateQuiz(request, env, username, quizId) {
+  const body = await requestJson(request);
+  const name = body.name ? cleanDisplay(body.name) : null;
+  const isActive = typeof body.is_active === 'boolean' ? body.is_active : null;
+  const updates = [];
+  const bindings = [];
+  if (name) { updates.push("name = ?"); bindings.push(name); }
+  if (isActive !== null) { 
+    updates.push("is_active = ?"); 
+    bindings.push(isActive ? 1 : 0);
+    // If activating, deactivate others
+    if (isActive) {
+      await env.DB.prepare("UPDATE question_sets SET is_active = FALSE WHERE id != ?").bind(quizId).run();
+      await setSetting(env, 'active_question_set_id', String(quizId));
+      // Reload active questions
+      await loadActiveQuestions(env);
+    }
+  }
+  if (!updates.length) fail(422, "Tidak ada perubahan.");
+  bindings.push(quizId);
+  await env.DB.prepare(`UPDATE question_sets SET ${updates.join(", ")} WHERE id = ?`).bind(...bindings).run();
+  await env.DB.prepare(
+    "INSERT INTO audit_logs (admin_username, action, detail, created_at) VALUES (?, 'UPDATE_QUIZ', ?, ?)"
+  ).bind(username, `Updated quiz ${quizId}`, Date.now()).run();
+  return json({ success: true });
+}
+
+async function deleteQuiz(request, env, username, quizId) {
+  // Prevent deleting the active set
+  const activeSetId = await getSetting(env, 'active_question_set_id');
+  if (Number(activeSetId) === Number(quizId)) {
+    fail(409, "Tidak bisa menghapus ujian yang sedang aktif. Nonaktifkan terlebih dahulu.");
+  }
+  await env.DB.prepare("DELETE FROM question_sets WHERE id = ?").bind(quizId).run();
+  await env.DB.prepare(
+    "INSERT INTO audit_logs (admin_username, action, detail, created_at) VALUES (?, 'DELETE_QUIZ', ?, ?)"
+  ).bind(username, `Deleted quiz ${quizId}`, Date.now()).run();
+  return json({ success: true });
+}
+
+// Extract text from .docx (ZIP with word/document.xml)
+function extractDocxText(buffer) {
+  const decoder = new TextDecoder();
+  const xml = decoder.decode(buffer);
+  const docXmlMatch = xml.match(/word\/document\.xml[^]*?<w:body>([^]*?)<\/w:body>/);
+  if (docXmlMatch) {
+    return docXmlMatch[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+  return xml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+// Question import parser
+function parseQuestionText(text) {
+  // Normalize: ensure each question/option/answer starts on new line
+  let normalized = text
+    .replace(/(\d+\.)/g, '\n$1')
+    .replace(/(\[A\])/gi, '\n$1')
+    .replace(/(\[B\])/gi, '\n$1')
+    .replace(/(\[C\])/gi, '\n$1')
+    .replace(/(\[D\])/gi, '\n$1')
+    .replace(/(JAWABAN:)/gi, '\n$1');
+  
+  const lines = normalized.split('\n').map(l => l.trim()).filter(l => l.length > 0);
+  const questions = [];
+  let current = null;
+  for (const line of lines) {
+    if (/^\d+\.\s*/.test(line)) {
+      if (current) questions.push(current);
+      const idMatch = line.match(/^(\d+)\.\s*(.*)/);
+      if (idMatch) {
+        current = { question_id: Number(idMatch[1]), text: idMatch[2], options: {}, answer: null };
+      }
+    } else if (/^\[A\]/i.test(line)) {
+      if (current) current.options.A = line.slice(3).trim();
+    } else if (/^\[B\]/i.test(line)) {
+      if (current) current.options.B = line.slice(3).trim();
+    } else if (/^\[C\]/i.test(line)) {
+      if (current) current.options.C = line.slice(3).trim();
+    } else if (/^\[D\]/i.test(line)) {
+      if (current) current.options.D = line.slice(3).trim();
+    } else if (/^JAWABAN:\s*[A-D]/i.test(line)) {
+      if (current) current.answer = line.match(/[A-D]/i)[0].toUpperCase();
+    }
+  }
+  if (current) questions.push(current);
+  return questions.filter(q => q.text && q.answer && Object.keys(q.options).length === 4);
+}
+
+async function importQuizQuestions(request, env, username, quizId) {
+  const contentType = request.headers.get("content-type") || "";
+  let text = "";
+  let buffer = null;
+  
+  if (contentType.includes("multipart/form-data")) {
+    try {
+      const formData = await request.formData();
+      const file = formData.get("file");
+      if (!file) fail(422, "File tidak ditemukan.");
+      const arrayBuffer = await file.arrayBuffer();
+      buffer = new Uint8Array(arrayBuffer);
+    } catch (e) {
+      fail(422, "Gagal memproses file upload. Coba gunakan format text/plain atau application/octet-stream.");
+    }
+  } else if (contentType.includes("application/octet-stream") || contentType.includes("application/vnd.openxmlformats-officedocument.wordprocessingml.document")) {
+    const arrayBuffer = await request.arrayBuffer();
+    buffer = new Uint8Array(arrayBuffer);
+  } else {
+    text = await request.text();
+  }
+
+  // Process binary buffer (for .docx files)
+  if (buffer) {
+    // Try to detect .docx (PK header = ZIP file)
+    if (buffer[0] === 0x50 && buffer[1] === 0x4B) {
+      text = extractDocxText(buffer);
+    } else {
+      text = new TextDecoder().decode(buffer);
+    }
+  }
+  const parsed = parseQuestionText(text);
+  if (!parsed.length) fail(422, "Tidak ada soal valid ditemukan. Periksa format file.");
+  // Check for duplicate question_ids in this import
+  const importIds = new Set();
+  for (const q of parsed) {
+    if (importIds.has(q.question_id)) fail(422, `ID soal duplikat dalam import: ${q.question_id}`);
+    importIds.add(q.question_id);
+  }
+  // Check existing question_ids in this set
+  const existing = await env.DB.prepare(
+    "SELECT question_id FROM question_questions WHERE set_id = ?"
+  ).bind(quizId).all();
+  const existingIds = new Set(existing.results.map(r => r.question_id));
+  for (const q of parsed) {
+    if (existingIds.has(q.question_id)) fail(409, `ID soal ${q.question_id} sudah ada di ujian ini.`);
+  }
+  // Insert
+  const batch = await env.DB.batch(
+    parsed.map(q => env.DB.prepare(
+      `INSERT INTO question_questions (set_id, question_id, text, options, answer)
+       VALUES (?, ?, ?, ?, ?)`
+    ).bind(quizId, q.question_id, q.text, JSON.stringify(q.options), q.answer))
+  );
+  const imported = batch.reduce((sum, r) => sum + r.meta.changes, 0);
+  await env.DB.prepare(
+    "INSERT INTO audit_logs (admin_username, action, detail, created_at) VALUES (?, 'IMPORT_QUESTIONS', ?, ?)"
+  ).bind(username, `Imported ${imported} questions to quiz ${quizId}`, Date.now()).run();
+  return json({ imported, total_in_quiz: existingIds.size + imported });
+}
+
+async function deleteQuizQuestion(request, env, username, quizId, questionId) {
+  await env.DB.prepare("DELETE FROM question_questions WHERE set_id = ? AND question_id = ?")
+    .bind(quizId, questionId).run();
+  await env.DB.prepare(
+    "INSERT INTO audit_logs (admin_username, action, detail, created_at) VALUES (?, 'DELETE_QUESTION', ?, ?)"
+  ).bind(username, `Deleted question ${questionId} from quiz ${quizId}`, Date.now()).run();
+  return json({ success: true });
+}
+
 async function attemptState(request, env) {
   const attempt = await getAttempt(request, env);
   if (attempt.status !== "IN_PROGRESS") return json({ status: attempt.status });
+  const quizPaused = (await getSetting(env, 'quiz_paused')) === 'true';
+  if (quizPaused) {
+    return json({ status: "PAUSED", message: "Evaluasi dijeda oleh administrator." });
+  }
   const timerStartedAt = await ensureTimerStarted(attempt, env);
   if (remainingTimeMs(timerStartedAt) === 0) {
     await completeAttempt(attempt, env, true);
@@ -593,9 +917,9 @@ async function attemptState(request, env) {
     status: "IN_PROGRESS",
     name: attempt.name_original,
     department: attempt.department,
-    questions,
+    questions: Array.from(ACTIVE_QUESTION_BY_ID.values()),
     answers,
-    remaining_ms: remainingTimeMs(timerStartedAt),
+    remaining_ms: remainingTimeMs(timerStartedAt.timerStartedAt, Date.now(), timerStartedAt.timerLimitMs),
   });
 }
 
@@ -604,15 +928,18 @@ async function saveAnswer(request, env) {
   const body = await requestJson(request);
   if (
     !Number.isInteger(body.question_id) ||
-    !questionById.has(body.question_id) ||
+    !ACTIVE_QUESTION_BY_ID.has(body.question_id) ||
     !["A", "B", "C", "D"].includes(body.answer)
   ) {
     fail(422, "Soal atau jawaban tidak valid.");
   }
   const attempt = await getAttempt(request, env);
   if (attempt.status !== "IN_PROGRESS") fail(409, "Evaluasi sudah selesai.");
-  const timerStartedAt = await ensureTimerStarted(attempt, env);
-  if (remainingTimeMs(timerStartedAt) === 0) {
+  if ((await getSetting(env, 'quiz_paused')) === 'true') {
+    fail(409, { code: "PAUSED", message: "Evaluasi dijeda oleh administrator." });
+  }
+  const timerInfo = await ensureTimerStarted(attempt, env);
+  if (remainingTimeMs(timerInfo.timerStartedAt, Date.now(), timerInfo.timerLimitMs) === 0) {
     fail(409, { code: "TIME_EXPIRED", message: "Waktu evaluasi telah habis." });
   }
   const result = await env.DB.prepare(
@@ -625,7 +952,7 @@ async function saveAnswer(request, env) {
       body.question_id,
       body.answer,
       attempt.id,
-      TIME_LIMIT_MS,
+      timerInfo.timerLimitMs,
       Date.now(),
     )
     .run();
@@ -638,8 +965,11 @@ async function submitAttempt(request, env) {
   const attempt = await getAttempt(request, env);
   if (attempt.status === "COMPLETED") return json({ ok: true });
   if (attempt.status !== "IN_PROGRESS") fail(409, "Sesi tidak aktif.");
-  const timerStartedAt = await ensureTimerStarted(attempt, env);
-  const expired = remainingTimeMs(timerStartedAt) === 0;
+  if ((await getSetting(env, 'quiz_paused')) === 'true') {
+    fail(409, { code: "PAUSED", message: "Evaluasi dijeda oleh administrator." });
+  }
+  const timerInfo = await ensureTimerStarted(attempt, env);
+  const expired = remainingTimeMs(timerInfo.timerStartedAt, Date.now(), timerInfo.timerLimitMs) === 0;
   const saved = await env.DB.prepare(
     "SELECT question_id, answer FROM answers WHERE attempt_id = ?",
   )
@@ -648,7 +978,7 @@ async function submitAttempt(request, env) {
   const answers = Object.fromEntries(
     saved.results.map((row) => [row.question_id, row.answer]),
   );
-  const missing = questionIds.filter((id) => !Object.hasOwn(answers, id));
+  const missing = ACTIVE_QUESTION_IDS.filter((id) => !Object.hasOwn(answers, id));
   if (missing.length && !expired) {
     fail(422, { message: "Masih ada soal yang belum dijawab.", missing });
   }
@@ -659,15 +989,15 @@ async function submitAttempt(request, env) {
 }
 
 function reviewRows(answers) {
-  return questions.map((question) => {
+  return Array.from(ACTIVE_QUESTION_BY_ID.values()).map((question) => {
     const answer = answers[question.id] ?? null;
     return {
       id: question.id,
       text: question.text,
       options: question.options,
       answer,
-      correct: answerKey[question.id],
-      is_correct: answer === answerKey[question.id],
+      correct: ACTIVE_ANSWER_KEY[question.id],
+      is_correct: answer === ACTIVE_ANSWER_KEY[question.id],
     };
   });
 }
@@ -694,7 +1024,7 @@ async function result(request, env) {
     finished_at: timestampIso(attempt.finished_at),
     duration_seconds: durationSeconds,
     score: Number(attempt.score),
-    total: questions.length,
+    total: ACTIVE_QUESTION_IDS.length,
     correct: attempt.correct_count,
     wrong: attempt.wrong_count,
     percent: Number(attempt.score),
@@ -1070,41 +1400,55 @@ async function deleteParticipant(request, participantId, env, adminUsername) {
 
 async function updateParticipant(request, participantId, env, adminUsername) {
   const body = await requestJson(request);
-  if (!validString(body.name, 3, 100) || !validString(body.department, 2, 100)) {
-    fail(422, "Nama dan departemen wajib diisi.");
-  }
-  const name = cleanDisplay(body.name);
-  const department = cleanDisplay(body.department);
-  if (name.length < 3 || department.length < 2) {
-    fail(422, "Nama dan departemen terlalu pendek.");
-  }
-  const current = await env.DB.prepare(
-    "SELECT name_original, department FROM participants WHERE id = ?",
-  )
-    .bind(participantId)
-    .first();
-  if (!current) fail(404, "Peserta tidak ditemukan.");
-  const nameNorm = normalizeName(name);
-  const duplicate = await env.DB.prepare(
-    "SELECT id FROM participants WHERE name_norm = ? AND id != ?",
-  )
-    .bind(nameNorm, participantId)
-    .first();
-  if (duplicate) fail(409, "Nama tersebut sudah digunakan peserta lain.");
-
-  const detail = `Ubah peserta: ${current.name_original} / ${current.department} -> ${name} / ${department}`.slice(
-    0,
-    250,
-  );
+  const updates = [];
+  const bindings = [];
   const now = Date.now();
+  let detail = "";
+  
+  if (typeof body.is_hidden === 'boolean') {
+    updates.push("is_hidden = ?");
+    bindings.push(body.is_hidden ? 1 : 0);
+    detail = `Hide/Show participant ${participantId}: ${body.is_hidden ? 'hidden' : 'shown'}`;
+  }
+  
+  if (body.name && body.department) {
+    if (!validString(body.name, 3, 100) || !validString(body.department, 2, 100)) {
+      fail(422, "Nama dan departemen wajib diisi.");
+    }
+    const name = cleanDisplay(body.name);
+    const department = cleanDisplay(body.department);
+    if (name.length < 3 || department.length < 2) {
+      fail(422, "Nama dan departemen terlalu pendek.");
+    }
+    const current = await env.DB.prepare(
+      "SELECT name_original, department FROM participants WHERE id = ?",
+    ).bind(participantId).first();
+    if (!current) fail(404, "Peserta tidak ditemukan.");
+    const nameNorm = normalizeName(name);
+    const duplicate = await env.DB.prepare(
+      "SELECT id FROM participants WHERE name_norm = ? AND id != ?",
+    ).bind(nameNorm, participantId).first();
+    if (duplicate) fail(409, "Nama tersebut sudah digunakan peserta lain.");
+    
+    updates.push("name_original = ?");
+    updates.push("name_norm = ?");
+    updates.push("department = ?");
+    bindings.push(name);
+    bindings.push(nameNorm);
+    bindings.push(department);
+    
+    detail = `Ubah peserta: ${current.name_original} / ${current.department} -> ${name} / ${department}`.slice(0, 250);
+  }
+  
+  if (!updates.length) return json({ success: true });
+  bindings.push(participantId);
+  
   const result = await env.DB.batch([
-    env.DB.prepare(
-      "UPDATE participants SET name_original = ?, name_norm = ?, department = ? WHERE id = ?",
-    ).bind(name, nameNorm, department, participantId),
+    env.DB.prepare(`UPDATE participants SET ${updates.join(", ")} WHERE id = ?`).bind(...bindings),
     env.DB.prepare(
       `INSERT INTO audit_logs (admin_username, action, participant_id, detail, created_at)
        VALUES (?, 'UPDATE_PARTICIPANT', ?, ?, ?)`,
-    ).bind(adminUsername, participantId, detail, now),
+    ).bind(adminUsername, participantId, detail || `Updated participant ${participantId}`, now),
   ]);
   if (!result[0].meta.changes) fail(404, "Peserta tidak ditemukan.");
   return json({ ok: true });
@@ -1145,8 +1489,41 @@ async function route(request, env) {
     if (path === "/api/admin/participants" && method === "GET") {
       return adminParticipants(url, env);
     }
+    if (path === "/api/admin/participants" && method === "POST") {
+      return addParticipant(request, env, username);
+    }
     if (path === "/api/admin/participants/import" && method === "POST") {
       return importParticipants(request, env, username);
+    }
+    if (path === "/api/admin/settings" && method === "GET") {
+      return adminSettings(env, username);
+    }
+    if (path === "/api/admin/settings" && method === "PUT") {
+      return updateSetting(request, env, username);
+    }
+    if (path === "/api/admin/quiz/toggle-pause" && method === "POST") {
+      return togglePause(request, env, username);
+    }
+    if (path === "/api/admin/quizzes" && method === "GET") {
+      return adminQuizzes(env);
+    }
+    if (path === "/api/admin/quizzes" && method === "POST") {
+      return createQuiz(request, env, username);
+    }
+    const quizMatch = path.match(/^\/api\/admin\/quizzes\/(\d+)$/);
+    if (quizMatch && method === "PUT") {
+      return updateQuiz(request, env, username, Number(quizMatch[1]));
+    }
+    if (quizMatch && method === "DELETE") {
+      return deleteQuiz(request, env, username, Number(quizMatch[1]));
+    }
+    const quizImportMatch = path.match(/^\/api\/admin\/quizzes\/(\d+)\/import$/);
+    if (quizImportMatch && method === "POST") {
+      return importQuizQuestions(request, env, username, Number(quizImportMatch[1]));
+    }
+    const quizQuestionMatch = path.match(/^\/api\/admin\/quizzes\/(\d+)\/questions\/(\d+)$/);
+    if (quizQuestionMatch && method === "DELETE") {
+      return deleteQuizQuestion(request, env, username, Number(quizQuestionMatch[1]), Number(quizQuestionMatch[2]));
     }
     if (path === "/api/admin/attempts" && method === "GET") {
       return adminAttempts(url, env);

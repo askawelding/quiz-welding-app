@@ -684,6 +684,182 @@ th {
   padding: 22px;
   box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
 }
+
+/* Two-column grid for Settings & Quiz Management */
+.admin-grid-two {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 20px;
+  margin-block: 20px 0;
+}
+
+/* Gap between all major admin sections */
+.admin-grid-two + .admin-panel,
+.attempts-panel + .admin-grid-two,
+.admin-panel.participant-roster-panel {
+  margin-block-start: 20px;
+}
+
+/* Mobile: stack grid */
+@media (max-width: 900px) {
+  .admin-grid-two {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 900px) {
+  .admin-grid-two {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Quiz header actions (add participant + create quiz) */
+.quiz-header-actions {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-block-end: 16px;
+}
+
+/* Settings row: label + input + button inline */
+.settings-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-block-end: 12px;
+}
+.settings-row label {
+  font-size: 14px;
+  font-weight: 500;
+  color: #334155;
+  white-space: nowrap;
+}
+.settings-row input[type="number"] {
+  flex: 1;
+  min-width: 140px;
+  max-width: 200px;
+}
+.settings-row .sm {
+  flex-shrink: 0;
+}
+
+/* Quiz actions: 3 buttons with gap */
+.quiz-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Pause toggle switch (like Tampilkan Tersembunyi) */
+.pause-toggle-field {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.pause-toggle-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #334155;
+  white-space: nowrap;
+}
+.pause-toggle-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 48px;
+  height: 28px;
+  flex-shrink: 0;
+}
+.pause-toggle-switch input {
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+.pause-toggle-slider {
+  position: absolute;
+  inset: 0;
+  background: #cbd5e1;
+  border-radius: 14px;
+  transition: background 0.2s ease;
+}
+.pause-toggle-slider::before {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 22px;
+  height: 22px;
+  background: #fff;
+  border-radius: 50%;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.2);
+  transition: transform 0.2s ease;
+}
+.pause-toggle-switch input:checked + .pause-toggle-slider {
+  background: #16a34a;
+}
+.pause-toggle-switch input:checked + .pause-toggle-slider::before {
+  transform: translateX(20px);
+}
+.pause-toggle-switch input:focus-visible + .pause-toggle-slider {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* Toggle switch for "Tampilkan tersembunyi" */
+.toggle-field {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.toggle-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #334155;
+  white-space: nowrap;
+}
+.toggle-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 48px;
+  height: 28px;
+  flex-shrink: 0;
+}
+.toggle-switch input {
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+.toggle-slider {
+  position: absolute;
+  inset: 0;
+  background: #cbd5e1;
+  border-radius: 14px;
+  transition: background 0.2s ease;
+}
+.toggle-slider::before {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 22px;
+  height: 22px;
+  background: #fff;
+  border-radius: 50%;
+  box-shadow: 0 2px 4px rgba(15, 23, 42, 0.15);
+  transition: transform 0.2s ease;
+}
+.toggle-switch input:checked + .toggle-slider {
+  background: #16a34a;
+}
+.toggle-switch input:checked + .toggle-slider::before {
+  transform: translateX(20px);
+}
+.toggle-switch input:focus-visible + .toggle-slider {
+  box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.3);
+}
+
 .participant-roster-panel {
   margin-block-end: 20px;
 }
@@ -895,6 +1071,33 @@ th {
 
   .pager {
     flex-wrap: wrap;
+    gap: 8px;
+  }
+  .pager button {
+    flex: 1;
+    min-width: 120px;
+  }
+  .pager .small.muted {
+    flex-basis: 100%;
+    text-align: center;
+    order: -1;
+  }
+
+  /* Settings row mobile: label + input on top, button below */
+  .settings-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .settings-row label {
+    text-align: left;
+  }
+  .settings-row input[type="number"] {
+    max-width: none;
+    width: 100%;
+  }
+  .settings-row .sm {
+    width: 100%;
   }
 }
 
