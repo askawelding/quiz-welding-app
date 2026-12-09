@@ -1076,7 +1076,7 @@ async function dash() {
     "button",
     {
       type: "button",
-      class: "sm ghost",
+      class: "ghost settings-save-btn",
       onclick: saveSettings,
     },
     "Simpan pengaturan",

@@ -9,27 +9,18 @@ import {
   QuestionImportError,
 } from "./question-import.js";
 
-// Default questions loaded at build time (fallback, can be overridden by DB)
-import questions from "../backend/data/questions.json" with { type: "json" };
-import rawAnswerKey from "../backend/data/answer_key.json" with { type: "json" };
-const defaultQuestionIds = questions.map((question) => question.id);
-const defaultAnswerKey = Object.fromEntries(
-  Object.entries(rawAnswerKey).map(([id, answer]) => [Number(id), answer]),
-);
-const defaultQuestionById = new Map(questions.map((question) => [question.id, question]));
-
-// Runtime-loaded questions (loaded from DB on first request or when active exam changes)
-let ACTIVE_QUESTIONS = null;
-let ACTIVE_QUESTION_IDS = defaultQuestionIds;
-let ACTIVE_ANSWER_KEY = defaultAnswerKey;
-let ACTIVE_QUESTION_BY_ID = defaultQuestionById;
+// Questions di-load hanya dari database (tidak ada fallback hardcoded,
+// agar soal & kunci jawaban tidak bocor ke repo publik).
+let ACTIVE_QUESTION_IDS = [];
+let ACTIVE_ANSWER_KEY = {};
+let ACTIVE_QUESTION_BY_ID = new Map();
 
 async function loadActiveQuestions(env) {
   const setId = Number(await getSetting(env, 'active_question_set_id'));
   if (!setId) {
-    ACTIVE_QUESTION_IDS = defaultQuestionIds;
-    ACTIVE_ANSWER_KEY = defaultAnswerKey;
-    ACTIVE_QUESTION_BY_ID = defaultQuestionById;
+    ACTIVE_QUESTION_IDS = [];
+    ACTIVE_ANSWER_KEY = {};
+    ACTIVE_QUESTION_BY_ID = new Map();
     return;
   }
   const result = await env.DB.prepare(
@@ -38,14 +29,6 @@ async function loadActiveQuestions(env) {
      WHERE set_id = ?
      ORDER BY question_id`
   ).bind(setId).all();
-
-  if (result.results.length === 0) {
-    // Fallback to default questions if DB empty
-    ACTIVE_QUESTION_IDS = defaultQuestionIds;
-    ACTIVE_ANSWER_KEY = defaultAnswerKey;
-    ACTIVE_QUESTION_BY_ID = defaultQuestionById;
-    return;
-  }
 
   const ids = result.results.map(r => r.question_id);
   const answers = {};
@@ -896,6 +879,7 @@ async function attemptState(request, env) {
   if (quizPaused) {
     return json({ status: "PAUSED", message: "Evaluasi dijeda oleh administrator." });
   }
+  await loadActiveQuestions(env);
   const timerInfo = await ensureTimerStarted(attempt, env);
   if (remainingTimeMs(timerInfo.timerStartedAt, Date.now(), timerInfo.timerLimitMs) === 0) {
     await completeAttempt(attempt, env, true);

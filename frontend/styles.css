@@ -735,13 +735,13 @@ th {
   color: #334155;
   white-space: nowrap;
 }
-.settings-row input[type="number"] {
+.settings-row input[type="number"],
+.settings-row .settings-save-btn {
   flex: 1;
   min-width: 140px;
   max-width: 200px;
-}
-.settings-row .sm {
-  flex-shrink: 0;
+  min-height: 46px;
+  padding: 10px 12px;
 }
 
 /* Quiz actions: 3 buttons with gap */
@@ -1092,11 +1092,9 @@ th {
   .settings-row label {
     text-align: left;
   }
-  .settings-row input[type="number"] {
+  .settings-row input[type="number"],
+  .settings-row .settings-save-btn {
     max-width: none;
-    width: 100%;
-  }
-  .settings-row .sm {
     width: 100%;
   }
 }

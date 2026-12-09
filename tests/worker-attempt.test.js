@@ -43,11 +43,24 @@ async function attemptFixture(ageMs, answers = []) {
           return { status: attempt.status };
         }
         if (sql === "SELECT value FROM quiz_settings WHERE key = ?") {
+          if (values[0] === "active_question_set_id") return { value: "1" };
           return { value: "false" };
         }
         throw new Error(`Unexpected first() query: ${sql}`);
       },
       async all() {
+        if (sql.includes("FROM question_questions")) {
+          return {
+            results: [
+              {
+                question_id: 1,
+                text: "Soal tes?",
+                options: '{"A":"a","B":"b","C":"c","D":"d"}',
+                answer: "A",
+              },
+            ],
+          };
+        }
         if (sql.includes("FROM answers WHERE attempt_id = ?")) {
           return { results: answers };
         }

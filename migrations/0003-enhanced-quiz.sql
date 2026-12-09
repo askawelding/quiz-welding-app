@@ -39,7 +39,7 @@ CREATE INDEX IF NOT EXISTS ix_settings_key ON quiz_settings(key);
 -- Seed question_sets
 INSERT INTO question_sets (id, name, is_active) VALUES (1, 'Ujian 1', 1);
 
--- Seed questions from questions.json + answer_key.json
+-- Seed questions (sumber asli: questions.json + answer_key.json, sekarang hanya dari DB)
 INSERT INTO question_questions (set_id, question_id, text, options, answer) VALUES
   (1, 1, 'Operator menyalakan mesin dan melihat lampu switch sudah menyala. Namun, counter masih menunjukkan jumlah produksi dari shift sebelumnya. Apa alasan counter harus dikembalikan ke posisi nol sebelum produksi dimulai?', '{"A": "Agar mesin dapat bekerja lebih cepat.", "B": "Agar hasil perhitungan produksi pada shift berjalan tidak tercampur dengan data sebelumnya yang potensi jumping proses dan jumlah part minus.", "C": "Agar tekanan udara mesin menjadi stabil.", "D": "Agar sensor mesin dapat mendeteksi keberadaan part."}', 'B'),
   (1, 2, 'Ketika kran air dibuka, indikator aliran air terlihat bergerak. Namun, ketika kran ditutup, mesin masih dapat melakukan proses welding. Apa kesimpulan yang paling tepat?', '{"A": "Sistem pendingin dan pengaman mesin sudah bekerja normal.", "B": "Indikator air tidak perlu diperiksa kembali.", "C": "Fungsi Limit Switch pada kran air perlu diperiksa karena mesin seharusnya tidak dapat melakukan proses ketika kran ditutup.", "D": "Mesin dapat tetap digunakan selama aliran air sebelumya terlihat normal."}', 'C'),

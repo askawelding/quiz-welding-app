@@ -4,36 +4,30 @@ Kuis online tanpa login. Peserta mencari dan memilih nama yang terdaftar; depart
 
 ## Struktur
 ```
-source/           evaluasi.md, jawaban.md  (sumber soal & kunci)
-scripts/build_questions.py   parse source -> backend/data/*.json (+ cek kunci di dua file)
-backend/app/      main.py (API), core.py (penilaian, keamanan), db.py
-backend/data/     questions.json (publik), answer_key.json (HANYA dibaca backend)
-backend/create_admin.py
-frontend/         HTML/CSS/JS statis, tanpa build. Disajikan oleh backend (same-origin)
-schema.sql        skema PostgreSQL
-tests/test_core.py
+worker/           Cloudflare Worker (API backend, D1)
+frontend/         HTML/CSS/JS statis, tanpa build. Disajikan Worker (same-origin)
+migrations/       Migrasi D1 (skema + seed soal ke database)
+tests/            Uji unit Node (node --test)
+wrangler.jsonc    Konfigurasi Wrangler / D1
+package.json      Dependensi & skrip (dev, deploy, db:remote, admin:create)
 ```
-Stack: FastAPI + psycopg 3 + openpyxl, PostgreSQL, frontend vanilla JS (tanpa Node/Vite saat deploy).
+Soal dan kunci jawaban hanya tersimpan di database D1 (tabel `question_sets` dan `question_questions`), tidak ada file JSON yang dikomit ke repo.
 
 ## Setup lokal
 ```bash
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-createdb quiz                                   # atau pakai database cloud (Neon/Supabase)
-cp .env.example .env                            # isi DATABASE_URL dan SECRET_KEY
-set -a; source .env; set +a
-psql "$DATABASE_URL" -f schema.sql
-python scripts/build_questions.py
-cd backend && python create_admin.py admin      # password diminta interaktif; membaca .env dari root
-uvicorn app.main:app --env-file ../.env --host 0.0.0.0 --port 8000 # 1 worker (rate limit in-memory)
+npm install
+npx wrangler login
+npx wrangler d1 create quiz-welding   # salin database_id ke wrangler.jsonc
+npx wrangler secret put SECRET_KEY    # nilai acak minimal 32 karakter
+npm run db:local
+npm run admin:create -- admin
+npm test
+npm run dev
 ```
-Di PowerShell dari root project: aktifkan environment Python backend, lalu jalankan `python .\backend\create_admin.py admin`.
-Peserta: `http://localhost:8000/` - Admin: `http://localhost:8000/admin.html`
-
-Tes logika: `python tests/test_core.py`
+Peserta: `http://localhost:8787/` - Admin: `http://localhost:8787/admin.html`
 
 ## Ubah soal / kunci
-Edit `source/evaluasi.md` dan `source/jawaban.md`, jalankan `python scripts/build_questions.py`, restart backend. Skrip berhenti dengan pesan jika format salah atau kunci di dua file berbeda. Ubah soal sebelum evaluasi dibuka; mengubah setelah ada jawaban tersimpan dapat mengubah makna jawaban lama.
+Soal dan kunci hanya di database D1. Ubah melalui admin dashboard ("Edit Soal") atau impor file .docx/.txt baru; data langsung ditulis ke tabel `question_questions`. Ubah soal sebelum evaluasi dibuka; mengubah setelah ada jawaban tersimpan dapat mengubah makna jawaban lama.
 
 ## Penilaian
 Evaluasi memiliki batas waktu 250 detik (10 detik per soal). Countdown tetap berjalan saat halaman dimuat ulang. Ketika waktu habis, jawaban yang tersimpan dikirim otomatis; soal kosong dihitung salah. Nilai = jawaban benar / 25 x 100 (bobot sama, sesuai catatan penilaian di file soal), dihitung di backend.
@@ -60,7 +54,7 @@ Untuk database PostgreSQL sumber: `pg_dump "$DATABASE_URL" > backup.sql`. Untuk 
 
 ## Deploy Cloudflare Workers + D1
 
-Worker menyajikan frontend dan API pada satu origin; kunci jawaban tetap dibundel hanya di sisi Worker. Siapkan Node.js 20 atau lebih baru.
+Worker menyajikan frontend dan API pada satu origin; soal dan kunci jawaban hanya di database D1, tidak ada file kunci yang dikomit ke repo.
 
 1. Pasang dependensi dan autentikasi ke akun Cloudflare:
    ```powershell
