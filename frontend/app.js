@@ -1,4 +1,5 @@
 import { el, api, ApiError, fmtDate, fmtDur, brand, alertModal } from "./common.js";
+import { createAnswerQueue } from "./answer-queue.js";
 const root = document.getElementById("app");
 const KEY = "quiz_token";
 const tok = () => localStorage.getItem(KEY);
@@ -307,8 +308,7 @@ function quiz(s) {
     ans = {
       ...Object.fromEntries(Object.entries(s.answers).map(([k, v]) => [+k, v])),
     };
-  const dirty = new Set();
-  const timerDeadline = Date.now() + remainingMs;
+  let timerDeadline = performance.now() + remainingMs;
   let i = Math.max(
     0,
     Q.findIndex((q) => !ans[q.id]),
@@ -323,12 +323,14 @@ function quiz(s) {
   const body = el("div");
   let saveInterval;
   let timerInterval;
+  let syncInterval;
   let retryTimeout;
   let timeoutStarted = false;
   let timeoutRequestInFlight = false;
   const stopTimers = () => {
     clearInterval(saveInterval);
     clearInterval(timerInterval);
+    clearInterval(syncInterval);
     clearTimeout(retryTimeout);
   };
   show(
@@ -337,58 +339,92 @@ function quiz(s) {
     dlg,
   );
 
-  async function save(qid) {
-    try {
-      await api("/api/attempt/answers", {
-        method: "PUT",
-        token: tok(),
-        body: { question_id: qid, answer: ans[qid] },
-      });
-      dirty.delete(qid);
-    } catch (e) {
-      if (e.status === 401) {
-        stopTimers();
-        return boot();
+  const queue = createAnswerQueue(
+    async (qid, answer) => {
+      try {
+        await api("/api/attempt/answers", {
+          method: "PUT",
+          token: tok(),
+          body: { question_id: qid, answer },
+        });
+      } catch (e) {
+        // Sesi berakhir, dijeda, atau waktu habis: serahkan ke server.
+        if (e.status === 401 || e.status === 409) {
+          stopTimers();
+          boot();
+        }
+        throw e;
       }
-      if (e.status === 409 && e.detail && e.detail.code === "TIME_EXPIRED")
-        return;
-      if (e.status === 409) {
-        stopTimers();
-        return boot();
-      }
-      dirty.add(qid);
-    }
-    status.textContent = dirty.size
-      ? "Belum tersimpan, akan dicoba lagi"
-      : "Tersimpan";
-    status.className = "save" + (dirty.size ? " bad" : "");
-  }
-  saveInterval = setInterval(() => dirty.forEach(save), 5000);
-  const flush = async () => {
-    for (const q of [...dirty]) await save(q);
-    return !dirty.size;
-  };
+    },
+    ({ pending, saving, failed }) => {
+      status.textContent = saving
+        ? "Menyimpan…"
+        : failed
+          ? "Belum tersimpan, akan dicoba lagi"
+          : pending
+            ? "Menunggu tersimpan"
+            : "Tersimpan";
+      status.className = "save" + (failed || pending ? " bad" : "");
+    },
+  );
+  saveInterval = setInterval(() => queue.retry(), 5000);
+  const flush = () => queue.flush();
   const answered = () => Q.filter((q) => ans[q.id]).length;
 
   async function submitAtTimeout() {
     if (timeoutRequestInFlight) return;
     timeoutRequestInFlight = true;
     try {
-      await api("/api/attempt/submit", { method: "POST", token: tok() });
+      // Waktu server yang menentukan. Simpan dulu jawaban yang masih tertunda;
+      // server tetap menolak jawaban yang datang setelah waktu habis.
+      await flush();
+      await api("/api/attempt/submit", {
+        method: "POST",
+        token: tok(),
+        body: { auto: true },
+      });
       stopTimers();
       if (dlg.open) dlg.close();
       result();
     } catch (e) {
+      if (e.status === 409 && e.detail && e.detail.code === "TIME_REMAINING") {
+        // Deadline lokal keliru: server masih punya waktu. Ambil ulang dari server.
+        stopTimers();
+        timeoutRequestInFlight = false;
+        return boot();
+      }
       if (e.status === 401 || e.status === 409) {
         stopTimers();
         return boot();
       }
+      timeoutRequestInFlight = false;
       status.textContent =
         "Waktu habis. Pengiriman otomatis gagal; akan dicoba lagi.";
       retryTimeout = setTimeout(() => {
         timeoutRequestInFlight = false;
         submitAtTimeout();
       }, 5000);
+    }
+  }
+
+  async function resyncTimer() {
+    if (timeoutStarted) return;
+    try {
+      const s = await api("/api/attempt", { token: tok() });
+      if (s.status !== "IN_PROGRESS") {
+        stopTimers();
+        return boot();
+      }
+      const ms = Number(s.remaining_ms);
+      if (Number.isSafeInteger(ms) && ms >= 0) {
+        timerDeadline = performance.now() + ms;
+        updateTimer();
+      }
+    } catch (e) {
+      if (e.status === 401 || e.status === 409) {
+        stopTimers();
+        boot();
+      }
     }
   }
 
@@ -405,7 +441,7 @@ function quiz(s) {
   }
 
   function updateTimer() {
-    const remaining = Math.max(0, timerDeadline - Date.now());
+    const remaining = Math.max(0, timerDeadline - performance.now());
     const seconds = Math.ceil(remaining / 1000);
     const minutes = Math.floor(seconds / 60);
     const remainder = seconds % 60;
@@ -459,8 +495,7 @@ function quiz(s) {
                 checked: ans[q.id] === k,
                 onchange: () => {
                   ans[q.id] = k;
-                  status.textContent = "Menyimpan…";
-                  save(q.id);
+                  queue.enqueue(q.id, k);
                   draw();
                 },
               }),
@@ -596,6 +631,7 @@ function quiz(s) {
   }
   draw();
   timerInterval = setInterval(updateTimer, 250);
+  syncInterval = setInterval(resyncTimer, 30000);
   updateTimer();
 }
 

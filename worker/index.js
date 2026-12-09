@@ -64,6 +64,8 @@ async function setSetting(env, key, value) {
 }
 
 const DEFAULT_TIME_LIMIT_MS = 5 * 60 * 1000;
+const MIN_TIME_LIMIT_MS = 60 * 1000;
+const MAX_TIME_LIMIT_MS = 24 * 60 * 60 * 1000;
 const MSG_DONE =
   "Anda sudah pernah mengikuti evaluasi ini. Jika ingin melakukan pengulangan, silakan hubungi administrator.";
 const MSG_PROGRESS =
@@ -135,6 +137,74 @@ function timestampIso(timestamp) {
 
 function remainingTimeMs(timerStartedAt, now = Date.now(), timerLimitMs = DEFAULT_TIME_LIMIT_MS) {
   return Math.max(0, timerStartedAt + timerLimitMs - now);
+}
+
+// Batas waktu selalu disimpan dalam milidetik. Nilai yang tidak masuk akal
+// (mis. tersimpan dalam detik/menit) tidak boleh memperpendek ujian.
+function resolveTimeLimitMs(value) {
+  const ms = Number(value);
+  return Number.isSafeInteger(ms) &&
+    ms >= MIN_TIME_LIMIT_MS &&
+    ms <= MAX_TIME_LIMIT_MS
+    ? ms
+    : DEFAULT_TIME_LIMIT_MS;
+}
+
+// Beberapa database D1 tidak memiliki kolom attempts.timer_limit_ms (dibuat
+// manual atau belum dimigrasikan). Kemampuan schema dideteksi sekali per isolate
+// supaya semua query tetap valid pada kedua bentuk schema.
+const TIMER_LIMIT_SNAPSHOT_PREFIX = "attempt_limit_ms:";
+const timerLimitColumnCache = new WeakMap();
+
+function isValidTimerLimit(value) {
+  return Number.isSafeInteger(value) && value > 0;
+}
+
+async function hasTimerLimitColumn(env) {
+  const cached = timerLimitColumnCache.get(env.DB);
+  if (cached !== undefined) return cached;
+  let present = false;
+  try {
+    const info = await env.DB.prepare("PRAGMA table_info(attempts)").all();
+    present =
+      Array.isArray(info?.results) &&
+      info.results.some((row) => row?.name === "timer_limit_ms");
+  } catch {
+    // Probe gagal: anggap kolom tidak ada supaya semua query tetap valid.
+    // Limit tetap benar lewat snapshot quiz_settings.
+    present = false;
+  }
+  timerLimitColumnCache.set(env.DB, present);
+  return present;
+}
+
+// Pengganti snapshot per-attempt saat kolom tidak tersedia: bekukan limit pada
+// kontak pertama attempt yang sedang berjalan, agar perubahan setting admin
+// tidak memperpendek attempt tersebut.
+async function snapshotTimerLimit(attempt, env) {
+  const key = TIMER_LIMIT_SNAPSHOT_PREFIX + attempt.id;
+  const saved = await env.DB.prepare(
+    "SELECT value FROM quiz_settings WHERE key = ?",
+  )
+    .bind(key)
+    .first();
+  if (saved) return resolveTimeLimitMs(saved.value);
+  const limitMs = resolveTimeLimitMs(await getSetting(env, "time_limit_ms"));
+  await setSetting(env, key, String(limitMs));
+  return limitMs;
+}
+
+async function attemptTimerLimit(attempt, env) {
+  if (isValidTimerLimit(attempt.timer_limit_ms)) return attempt.timer_limit_ms;
+  if (await hasTimerLimitColumn(env)) {
+    const row = await env.DB.prepare(
+      "SELECT timer_limit_ms FROM attempts WHERE id = ?",
+    )
+      .bind(attempt.id)
+      .first();
+    if (isValidTimerLimit(row?.timer_limit_ms)) return row.timer_limit_ms;
+  }
+  return snapshotTimerLimit(attempt, env);
 }
 
 function clientIp(request) {
@@ -359,24 +429,27 @@ async function getAttempt(request, env) {
 }
 
 async function ensureTimerStarted(attempt, env) {
-  const hasValidTimerLimit = Number.isSafeInteger(attempt.timer_limit_ms) && attempt.timer_limit_ms > 0;
-  if (attempt.timer_started_at !== null && hasValidTimerLimit) {
-    return { timerStartedAt: attempt.timer_started_at, timerLimitMs: attempt.timer_limit_ms };
+  if (attempt.timer_started_at !== null && attempt.timer_started_at !== undefined) {
+    return {
+      timerStartedAt: attempt.timer_started_at,
+      timerLimitMs: await attemptTimerLimit(attempt, env),
+    };
   }
   const now = Date.now();
-  if (attempt.timer_started_at === null) {
-    await env.DB.prepare(
-      "UPDATE attempts SET timer_started_at = ? WHERE id = ? AND timer_started_at IS NULL",
-    )
-      .bind(now, attempt.id)
-      .run();
-  }
-  const row = await env.DB.prepare("SELECT timer_started_at, timer_limit_ms FROM attempts WHERE id = ?")
+  await env.DB.prepare(
+    "UPDATE attempts SET timer_started_at = ? WHERE id = ? AND timer_started_at IS NULL",
+  )
+    .bind(now, attempt.id)
+    .run();
+  const withTimerLimit = await hasTimerLimitColumn(env);
+  const row = await env.DB.prepare(
+    `SELECT timer_started_at${withTimerLimit ? ", timer_limit_ms" : ""} FROM attempts WHERE id = ?`,
+  )
     .bind(attempt.id)
     .first();
-  const timerLimitMs = (Number.isSafeInteger(row?.timer_limit_ms) && row.timer_limit_ms > 0)
+  const timerLimitMs = isValidTimerLimit(row?.timer_limit_ms)
     ? row.timer_limit_ms
-    : DEFAULT_TIME_LIMIT_MS;
+    : await attemptTimerLimit(attempt, env);
   return { timerStartedAt: row.timer_started_at, timerLimitMs };
 }
 
@@ -462,26 +535,47 @@ async function startAttempt(request, env) {
   // Load questions
   await loadActiveQuestions(env);
 
-  const timerLimitMs = Number(await getSetting(env, 'time_limit_ms') || DEFAULT_TIME_LIMIT_MS);
+  const timerLimitMs = resolveTimeLimitMs(await getSetting(env, 'time_limit_ms'));
+  const withTimerLimit = await hasTimerLimitColumn(env);
 
-  const batch = await env.DB.batch([
-    env.DB.prepare(
-      `INSERT INTO attempts
-       (participant_id, attempt_no, status, token_hash, started_at, timer_started_at, timer_limit_ms)
-       SELECT p.id, COALESCE(MAX(a.attempt_no), 0) + 1, 'IN_PROGRESS', ?, ?, ?, ?
-       FROM participants p LEFT JOIN attempts a ON a.participant_id = p.id
-       WHERE p.participant_code = ?
-         AND (p.first_attempt_available = 1 OR p.retry_allowed = 1)
-       GROUP BY p.id
-       RETURNING id`,
-    ).bind(tokenHash, now, now, timerLimitMs, participantCode),
+  const insertAttempt = env.DB.prepare(
+    `INSERT INTO attempts
+     (participant_id, attempt_no, status, token_hash, started_at, timer_started_at${
+       withTimerLimit ? ", timer_limit_ms" : ""
+     })
+     SELECT p.id, COALESCE(MAX(a.attempt_no), 0) + 1, 'IN_PROGRESS', ?, ?, ?${
+       withTimerLimit ? ", ?" : ""
+     }
+     FROM participants p LEFT JOIN attempts a ON a.participant_id = p.id
+     WHERE p.participant_code = ?
+       AND (p.first_attempt_available = 1 OR p.retry_allowed = 1)
+     GROUP BY p.id
+     RETURNING id`,
+  ).bind(
+    ...(withTimerLimit
+      ? [tokenHash, now, now, timerLimitMs, participantCode]
+      : [tokenHash, now, now, participantCode]),
+  );
+  const statements = [insertAttempt];
+  if (!withTimerLimit) {
+    // Simpan snapshot limit per attempt di quiz_settings (tanpa perubahan schema).
+    statements.push(
+      env.DB.prepare(
+        `INSERT INTO quiz_settings (key, value)
+         SELECT ? || id, ? FROM attempts WHERE token_hash = ?
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      ).bind(TIMER_LIMIT_SNAPSHOT_PREFIX, String(timerLimitMs), tokenHash),
+    );
+  }
+  statements.push(
     env.DB.prepare(
       `UPDATE participants SET first_attempt_available = 0, retry_allowed = 0
        WHERE participant_code = ?
        AND (first_attempt_available = 1 OR retry_allowed = 1)
        AND EXISTS (SELECT 1 FROM attempts WHERE token_hash = ?)`,
     ).bind(participantCode, tokenHash),
-  ]);
+  );
+  const batch = await env.DB.batch(statements);
   if (batch[0].results?.length) return json({ token });
 
   const participant = await env.DB.prepare(
@@ -492,7 +586,7 @@ async function startAttempt(request, env) {
   if (!participant) fail(404, "Peserta tidak terdaftar. Hubungi administrator.");
 
   let previous = await env.DB.prepare(
-    `SELECT a.id, a.status, a.timer_started_at, a.timer_limit_ms
+    `SELECT a.id, a.status, a.timer_started_at${withTimerLimit ? ", a.timer_limit_ms" : ""}
      FROM participants p JOIN attempts a ON a.participant_id = p.id
      WHERE p.participant_code = ? ORDER BY a.attempt_no DESC LIMIT 1`,
   )
@@ -501,7 +595,11 @@ async function startAttempt(request, env) {
   if (
     previous?.status === "IN_PROGRESS" &&
     previous.timer_started_at !== null &&
-    remainingTimeMs(previous.timer_started_at, Date.now(), previous.timer_limit_ms || DEFAULT_TIME_LIMIT_MS) === 0
+    remainingTimeMs(
+      previous.timer_started_at,
+      Date.now(),
+      await attemptTimerLimit(previous, env),
+    ) === 0
   ) {
     await completeAttempt(previous, env, true);
     previous = await env.DB.prepare(
@@ -648,14 +746,22 @@ async function importParticipants(request, env, username) {
 }
 
 // Settings handlers
-async function adminSettings(env, username) {
-  const rows = await env.DB.prepare('SELECT key, value FROM quiz_settings').all();
+export async function adminSettings(env, username) {
+  const rows = await env.DB.prepare(
+    "SELECT key, value FROM quiz_settings WHERE key NOT LIKE 'attempt_limit_ms:%'",
+  ).all();
   return json({ settings: Object.fromEntries(rows.results.map(r => [r.key, r.value])) });
 }
 
 async function updateSetting(request, env, username) {
   const body = await requestJson(request);
   if (!body.key || !body.value) fail(422, "Key and value required");
+  if (body.key === "time_limit_ms") {
+    const ms = Number(body.value);
+    if (resolveTimeLimitMs(ms) !== ms) {
+      fail(422, "Batas waktu harus dalam milidetik (minimal 1 menit).");
+    }
+  }
   await setSetting(env, body.key, body.value);
   if (body.key === 'active_question_set_id') {
     await loadActiveQuestions(env);
@@ -954,6 +1060,8 @@ async function saveAnswer(request, env) {
 
 async function submitAttempt(request, env) {
   await rateLimit(request, env, "submit", 20);
+  const body = await request.json().catch(() => ({}));
+  const autoSubmit = body?.auto === true;
   const attempt = await getAttempt(request, env);
   if (attempt.status === "COMPLETED") return json({ ok: true });
   if (attempt.status !== "IN_PROGRESS") fail(409, "Sesi tidak aktif.");
@@ -961,7 +1069,17 @@ async function submitAttempt(request, env) {
     fail(409, { code: "PAUSED", message: "Evaluasi dijeda oleh administrator." });
   }
   const timerInfo = await ensureTimerStarted(attempt, env);
-  const expired = remainingTimeMs(timerInfo.timerStartedAt, Date.now(), timerInfo.timerLimitMs) === 0;
+  const remainingMs = remainingTimeMs(timerInfo.timerStartedAt, Date.now(), timerInfo.timerLimitMs);
+  const expired = remainingMs === 0;
+  // Auto-submit tidak boleh mengakhiri ujian sebelum waktu server habis,
+  // walaupun jam/deadline di browser peserta keliru.
+  if (autoSubmit && !expired) {
+    fail(409, {
+      code: "TIME_REMAINING",
+      message: "Waktu evaluasi belum habis.",
+      remaining_ms: remainingMs,
+    });
+  }
   const saved = await env.DB.prepare(
     "SELECT question_id, answer FROM answers WHERE attempt_id = ?",
   )
@@ -1135,7 +1253,7 @@ function parseInteger(value, defaultValue, field) {
   return parsed;
 }
 
-async function adminAttempts(url, env) {
+export async function adminAttempts(url, env) {
   let page = parseInteger(url.searchParams.get("page"), 1, "page");
   let size = parseInteger(url.searchParams.get("size"), 20, "size");
   size = Math.max(1, Math.min(size, 100));
@@ -1173,10 +1291,13 @@ async function adminAttempts(url, env) {
     )
       .bind(...bindings)
       .first();
+  const withTimerLimit = await hasTimerLimitColumn(env);
   const loadRows = () =>
     env.DB.prepare(
       `SELECT a.id, a.attempt_no, a.status, a.score, a.correct_count, a.wrong_count,
-       a.started_at, a.finished_at, a.timer_started_at,
+       a.started_at, a.finished_at, a.timer_started_at${
+         withTimerLimit ? ", a.timer_limit_ms" : ""
+       },
        p.id AS participant_id, p.name_original,
        p.department, p.retry_allowed
      FROM attempts a JOIN participants p ON p.id = a.participant_id
@@ -1191,7 +1312,11 @@ async function adminAttempts(url, env) {
     if (
       row.status === "IN_PROGRESS" &&
       row.timer_started_at !== null &&
-      remainingTimeMs(row.timer_started_at) === 0
+      remainingTimeMs(
+        row.timer_started_at,
+        Date.now(),
+        await attemptTimerLimit(row, env),
+      ) === 0
     ) {
       await completeAttempt(row, env, true);
       refresh = true;
@@ -1204,7 +1329,7 @@ async function adminAttempts(url, env) {
     total: count.total,
     page,
     size,
-    rows: rows.results.map(({ timer_started_at, ...row }) => ({
+    rows: rows.results.map(({ timer_started_at, timer_limit_ms, ...row }) => ({
       ...row,
       score: row.score === null ? null : Number(row.score),
       started_at: timestampIso(row.started_at),
@@ -1213,7 +1338,7 @@ async function adminAttempts(url, env) {
   });
 }
 
-async function adminAttemptDetail(attemptId, env) {
+export async function adminAttemptDetail(attemptId, env) {
   let attempt = await env.DB.prepare(
     `SELECT a.*, p.name_original, p.department
      FROM attempts a JOIN participants p ON p.id = a.participant_id WHERE a.id = ?`,
@@ -1224,7 +1349,11 @@ async function adminAttemptDetail(attemptId, env) {
   if (
     attempt.status === "IN_PROGRESS" &&
     attempt.timer_started_at !== null &&
-    remainingTimeMs(attempt.timer_started_at) === 0
+    remainingTimeMs(
+      attempt.timer_started_at,
+      Date.now(),
+      await attemptTimerLimit(attempt, env),
+    ) === 0
   ) {
     await completeAttempt(attempt, env, true);
     attempt = await env.DB.prepare(
