@@ -20,6 +20,7 @@ async function attemptFixture(ageMs, answers = []) {
     token_hash: tokenHash,
     started_at: timerStartedAt,
     timer_started_at: timerStartedAt,
+    timer_limit_ms: 300000,
     name_original: "Puji Utomo",
     department: "Welding",
     score: null,

@@ -1768,7 +1768,7 @@ async function dash() {
         { class: "muted" },
         `Percobaan ke-${d.attempt_no} · ${d.status} · Nilai ${d.score ?? "-"} (${d.correct ?? "-"} benar, ${d.wrong ?? "-"} salah) · Mulai ${fmtDate(d.started_at)} · Durasi ${fmtDur(d.duration_seconds)}`,
       ),
-      d.review.map((q) =>
+      ...d.review.map((q) =>
         el(
           "div",
           { class: "rv " + (q.is_correct ? "ok" : "no") },

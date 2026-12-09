@@ -282,7 +282,7 @@ function landing(msg) {
             "ul",
             { class: "login-features" },
             [
-              "Waktu pengerjaan 05:00 untuk 25 soal",
+              "Waktu pengerjaan 10:00 untuk 25 soal",
               "Setiap nama hanya dapat mengikuti evaluasi satu kali",
             ].map((label) =>
               el(
@@ -308,7 +308,7 @@ function quiz(s) {
       ...Object.fromEntries(Object.entries(s.answers).map(([k, v]) => [+k, v])),
     };
   const dirty = new Set();
-  const timerDeadline = performance.now() + remainingMs;
+  const timerDeadline = Date.now() + remainingMs;
   let i = Math.max(
     0,
     Q.findIndex((q) => !ans[q.id]),
@@ -405,7 +405,7 @@ function quiz(s) {
   }
 
   function updateTimer() {
-    const remaining = Math.max(0, timerDeadline - performance.now());
+    const remaining = Math.max(0, timerDeadline - Date.now());
     const seconds = Math.ceil(remaining / 1000);
     const minutes = Math.floor(seconds / 60);
     const remainder = seconds % 60;
@@ -648,7 +648,7 @@ async function result() {
           ),
         ),
         el("h2", { class: "review-title" }, "Pembahasan per soal"),
-        r.review.map((q) =>
+        ...r.review.map((q) =>
           el(
             "div",
             { class: "rv " + (q.is_correct ? "ok" : "no") },

@@ -359,17 +359,25 @@ async function getAttempt(request, env) {
 }
 
 async function ensureTimerStarted(attempt, env) {
-  if (attempt.timer_started_at !== null) return { timerStartedAt: attempt.timer_started_at, timerLimitMs: attempt.timer_limit_ms || DEFAULT_TIME_LIMIT_MS };
+  const hasValidTimerLimit = Number.isSafeInteger(attempt.timer_limit_ms) && attempt.timer_limit_ms > 0;
+  if (attempt.timer_started_at !== null && hasValidTimerLimit) {
+    return { timerStartedAt: attempt.timer_started_at, timerLimitMs: attempt.timer_limit_ms };
+  }
   const now = Date.now();
-  await env.DB.prepare(
-    "UPDATE attempts SET timer_started_at = ? WHERE id = ? AND timer_started_at IS NULL",
-  )
-    .bind(now, attempt.id)
-    .run();
+  if (attempt.timer_started_at === null) {
+    await env.DB.prepare(
+      "UPDATE attempts SET timer_started_at = ? WHERE id = ? AND timer_started_at IS NULL",
+    )
+      .bind(now, attempt.id)
+      .run();
+  }
   const row = await env.DB.prepare("SELECT timer_started_at, timer_limit_ms FROM attempts WHERE id = ?")
     .bind(attempt.id)
     .first();
-  return { timerStartedAt: row.timer_started_at, timerLimitMs: row.timer_limit_ms || DEFAULT_TIME_LIMIT_MS };
+  const timerLimitMs = (Number.isSafeInteger(row?.timer_limit_ms) && row.timer_limit_ms > 0)
+    ? row.timer_limit_ms
+    : DEFAULT_TIME_LIMIT_MS;
+  return { timerStartedAt: row.timer_started_at, timerLimitMs };
 }
 
 export async function completeAttempt(attempt, env, onlyIfExpired = false) {
@@ -484,7 +492,7 @@ async function startAttempt(request, env) {
   if (!participant) fail(404, "Peserta tidak terdaftar. Hubungi administrator.");
 
   let previous = await env.DB.prepare(
-    `SELECT a.id, a.status, a.timer_started_at
+    `SELECT a.id, a.status, a.timer_started_at, a.timer_limit_ms
      FROM participants p JOIN attempts a ON a.participant_id = p.id
      WHERE p.participant_code = ? ORDER BY a.attempt_no DESC LIMIT 1`,
   )
@@ -493,7 +501,7 @@ async function startAttempt(request, env) {
   if (
     previous?.status === "IN_PROGRESS" &&
     previous.timer_started_at !== null &&
-    remainingTimeMs(previous.timer_started_at) === 0
+    remainingTimeMs(previous.timer_started_at, Date.now(), previous.timer_limit_ms || DEFAULT_TIME_LIMIT_MS) === 0
   ) {
     await completeAttempt(previous, env, true);
     previous = await env.DB.prepare(
