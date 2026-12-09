@@ -372,7 +372,8 @@ async function ensureTimerStarted(attempt, env) {
   return { timerStartedAt: row.timer_started_at, timerLimitMs: row.timer_limit_ms || DEFAULT_TIME_LIMIT_MS };
 }
 
-async function completeAttempt(attempt, env, onlyIfExpired = false) {
+export async function completeAttempt(attempt, env, onlyIfExpired = false) {
+  if (!ACTIVE_QUESTION_IDS.length) await loadActiveQuestions(env);
   const { timerStartedAt, timerLimitMs } = await ensureTimerStarted(attempt, env);
   const now = Date.now();
   const expired = remainingTimeMs(timerStartedAt, now, timerLimitMs) === 0;

@@ -113,6 +113,20 @@ async function getAttemptState({ env, token }) {
   );
 }
 
+test("expired attempt is graded when questions are not loaded yet", async () => {
+  const cold = await import(`../worker/index.js?cold=${Date.now()}`);
+  const fixture = await attemptFixture(400_000, [
+    { question_id: 1, answer: "A" },
+  ]);
+
+  assert.equal(
+    await cold.completeAttempt(fixture.attempt, fixture.env, true),
+    true,
+  );
+  assert.equal(fixture.attempt.status, "COMPLETED");
+  assert.equal(fixture.attempt.score, 100);
+});
+
 test("expired attempt is finalized when its saved session is reopened", async () => {
   const fixture = await attemptFixture(400_000, [
     { question_id: 1, answer: "A" },
