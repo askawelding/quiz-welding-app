@@ -42,6 +42,9 @@ async function attemptFixture(ageMs, answers = []) {
         if (sql === "SELECT status FROM attempts WHERE id = ?") {
           return { status: attempt.status };
         }
+        if (sql === "SELECT value FROM quiz_settings WHERE key = ?") {
+          return { value: "false" };
+        }
         throw new Error(`Unexpected first() query: ${sql}`);
       },
       async all() {

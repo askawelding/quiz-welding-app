@@ -228,8 +228,8 @@ async function dash() {
   // Manual participant add button
   const addParticipantBtn = el(
     "button",
-    { type: "button", class: "sm ghost", disabled: true, title: "Coming Soon" },
-    "Tambah peserta manual (Coming Soon)",
+    { type: "button", class: "sm", onclick: () => openAddParticipantModal() },
+    "Tambah peserta manual",
   );
 
   async function openAddParticipantModal() {
@@ -243,12 +243,16 @@ async function dash() {
       autocomplete: "name",
       placeholder: "Nama lengkap",
     });
-    const deptSelect = el("select", {
-      id: "participant-add-department",
-      name: "department",
+    const deptInput = el("input", {
+      type: "text",
+      minlength: 2,
+      maxlength: 100,
       required: true,
-      aria_label: "Pilih departemen",
+      placeholder: "Departemen",
+      list: "participant-department-options",
+      "aria-label": "Departemen",
     });
+    const deptOptions = el("datalist", { id: "participant-department-options" });
     const addError = el("p", { class: "err", role: "alert", hidden: true });
     const addSubmit = el("button", { type: "submit" }, "Tambah peserta");
     const addDialog = el(
@@ -272,7 +276,7 @@ async function dash() {
                 method: "POST",
                 body: {
                   name: nameInput.value,
-                  department: deptSelect.value,
+                  department: deptInput.value,
                 },
               });
               addDialog.close();
@@ -290,8 +294,9 @@ async function dash() {
         },
         el("label", { for: nameInput.id }, "Nama lengkap"),
         nameInput,
-        el("label", { for: deptSelect.id }, "Departemen"),
-        deptSelect,
+        el("label", { for: deptInput.id }, "Departemen"),
+        deptInput,
+        deptOptions,
         addError,
         el(
           "div",
@@ -314,15 +319,14 @@ async function dash() {
         document.removeEventListener("keydown", escHandler);
       }
     });
-    // Load departments for select
+    // Load departments for datalist suggestions
     try {
       const s = await call("/api/admin/summary");
       s.departments.forEach((d) =>
-        deptSelect.append(el("option", { value: d, selected: d }, d)),
+        deptOptions.append(el("option", { value: d })),
       );
     } catch (e) {
-      addError.textContent = "Gagal memuat departemen.";
-      addError.hidden = false;
+      // ignore
     }
   }
 
@@ -489,12 +493,17 @@ async function dash() {
 
   // Quiz management panel elements
   const quizList = el("div", { class: "quiz-list" });
-  const quizCreateBtn = el("button", {
-    type: "button",
-    class: "sm ghost",
-    disabled: true,
-    title: "Coming Soon",
-  }, "Buat ujian baru (Coming Soon)");
+  const quizCreateBtn = el(
+    "button",
+    { type: "button", class: "sm ghost", onclick: () => openCreateQuizModal() },
+    "Buat ujian baru",
+  );
+  const importQuizBtn = el(
+    "button",
+    { type: "button", class: "sm", onclick: () => importQuizQuestions() },
+    "Import soal",
+  );
+  const quizChoices = [];
 
   function openCreateQuizModal() {
     const quizNameInput = el("input", {
@@ -556,60 +565,88 @@ async function dash() {
       ),
     );
     document.body.append(quizDialog);
+    quizDialog.addEventListener("close", () => quizDialog.remove());
     quizDialog.showModal();
+  }
+
+  function quizCard(quiz) {
+    const running = quiz.is_active;
+    return el(
+      "div",
+      { class: `quiz-item${running ? " is-active" : ""}`, "aria-label": `Ujian: ${quiz.name}` },
+      el(
+        "div",
+        { class: "quiz-item-main" },
+        el("span", { class: "quiz-name" }, quiz.name),
+        el("span", { class: "quiz-meta" }, `${quiz.question_count} soal`),
+        running ? el("span", { class: "quiz-active-badge" }, "Sedang berjalan") : null,
+      ),
+      el(
+        "div",
+        { class: "quiz-actions" },
+        el(
+          "button",
+          { class: "sm ghost", type: "button", onclick: () => viewQuizQuestions(quiz.id, quiz.name) },
+          "Lihat soal",
+        ),
+        running
+          ? el("button", { class: "sm danger", type: "button", onclick: () => deactivateQuiz(quiz) }, "Hentikan")
+          : el("button", { class: "sm ghost", type: "button", onclick: () => activateQuiz(quiz) }, "Aktifkan"),
+        running
+          ? null
+          : el("button", { class: "sm ghost", type: "button", onclick: () => deleteQuiz(quiz.id) }, "Hapus"),
+      ),
+    );
   }
 
   async function loadQuizzes() {
     try {
-      const result = await call("/api/admin/quizzes");
+      const { quizzes } = await call("/api/admin/quizzes");
+      quizChoices.splice(0, quizChoices.length, ...quizzes);
+      const running = quizzes.find((q) => q.is_active);
+      const others = quizzes.filter((q) => !q.is_active);
       quizList.replaceChildren(
-        ...result.quizzes.map((q) => {
-          const isActive = q.is_active;
-          return el(
-            "div",
-            { class: "quiz-item", "aria-label": `Ujian: ${q.name}` },
-            el("span", {}, q.name),
-            el("span", { class: "small muted" }, `(${q.question_count} soal)`),
-            el(
-              "div",
-              { class: "quiz-actions" },
-              el(
-                "button",
-                {
-                  class: `sm ${isActive ? "danger" : "ghost"}`,
-                  type: "button",
-                  disabled: true,
-                  title: "Coming Soon",
-                },
-                isActive ? "Matikan" : "Aktifkan",
-              ),
-              el(
-                "button",
-                {
-                  class: "sm ghost",
-                  type: "button",
-                  disabled: true,
-                  title: "Coming Soon",
-                },
-                "Import soal (Coming Soon)",
-              ),
-              el(
-                "button",
-                {
-                  class: "sm ghost",
-                  type: "button",
-                  disabled: true,
-                  title: "Coming Soon",
-                },
-                "Hapus (Coming Soon)",
-              ),
-            ),
-          );
-        }),
+        el("p", { class: "quiz-group-title" }, "Sedang berjalan"),
+        running
+          ? quizCard(running)
+          : el("p", { class: "quiz-empty" }, "Belum ada ujian berjalan. Aktifkan salah satu ujian di bawah."),
+        el(
+          "div",
+          { class: "quiz-group-head" },
+          el("p", { class: "quiz-group-title" }, "Ujian lain"),
+          importQuizBtn,
+        ),
+        others.length
+          ? el("div", { class: "quiz-list-items" }, ...others.map(quizCard))
+          : el("p", { class: "quiz-empty" }, "Tidak ada ujian lain."),
       );
     } catch (e) {
       quizList.textContent = "Gagal memuat ujian.";
     }
+  }
+
+  function activateQuiz(quiz) {
+    const running = quizChoices.find((q) => q.is_active && q.id !== quiz.id);
+    if (running) {
+      alertModal(`Ujian "${running.name}" masih berjalan. Hentikan dulu sebelum mengaktifkan ujian lain.`);
+      return;
+    }
+    confirmModal(
+      { title: "Aktifkan ujian?", message: `"${quiz.name}" akan langsung dipakai peserta.`, confirmLabel: "Aktifkan" },
+      () => toggleQuizActive(quiz.id, true),
+    );
+  }
+
+  function deactivateQuiz(quiz) {
+    confirmModal(
+      {
+        title: "Hentikan ujian?",
+        message: `"${quiz.name}" berhenti dipakai peserta. Peserta memakai soal bawaan sampai ada ujian yang diaktifkan.`,
+        confirmLabel: "Hentikan",
+        intent: "danger",
+      },
+      () => toggleQuizActive(quiz.id, false),
+    );
   }
 
   async function toggleQuizActive(quizId, activate) {
@@ -642,50 +679,221 @@ async function dash() {
     });
   }
 
-  function importQuizQuestions(quizId) {
-    const fileInput = el("input", {
-      type: "file",
-      accept: ".txt,.docx",
-      "aria-label": "Pilih file soal",
-    });
-    const importError = el("p", { class: "err", role: "alert", hidden: true });
-
-    fileInput.onchange = async () => {
-      importError.hidden = true;
-      const file = fileInput.files?.[0];
-      if (!file) return;
-      try {
-        await call(`/api/admin/quizzes/${quizId}/import`, {
-          method: "POST",
-          rawBody: file,
-          contentType: file.type,
-        });
-        await loadQuizzes();
-        alertModal("Soal berhasil diimpor.");
-      } catch (e) {
-        importError.textContent = e.message;
-        importError.hidden = false;
-      } finally {
-        fileInput.value = "";
-      }
-    };
-
-    fileInput.click();
-  }
-
-  async function importQuizQuestionsFinish(quizId, file) {
-    try {
-      await call(`/api/admin/quizzes/${quizId}/import`, {
-        method: "POST",
-        rawBody: file,
-        contentType: file.type,
-      });
-      await loadQuizzes();
-      alertModal("Soal berhasil diimpor.");
-    } catch (e) {
-      alertModal(`Gagal: ${e.message}`);
+  function importQuizQuestions() {
+    if (!quizChoices.length) {
+      alertModal("Buat ujian dulu sebelum import soal.");
+      return;
     }
+    const preferred = quizChoices.find((q) => !q.is_active) || quizChoices[0];
+    const target = el(
+      "select",
+      { id: "quiz-import-target" },
+      ...quizChoices.map((q) =>
+        el("option", { value: q.id, selected: q.id === preferred.id }, q.is_active ? `${q.name} (berjalan)` : q.name),
+      ),
+    );
+    const fileInput = el("input", { id: "quiz-import-file", type: "file", accept: ".docx,.txt", required: true });
+    const keyInput = el("input", { id: "quiz-import-key", type: "file", accept: ".docx,.txt" });
+    const importError = el("p", { class: "err", role: "alert", hidden: true });
+    const submit = el("button", { type: "submit" }, "Import");
+    const dialog = el(
+      "dialog",
+      { class: "app-dialog quiz-import-dialog", "aria-labelledby": "quiz-import-title" },
+      el("h1", { id: "quiz-import-title" }, "Import soal"),
+      el(
+        "form",
+        {
+          onsubmit: async (event) => {
+            event.preventDefault();
+            importError.hidden = true;
+            const file = fileInput.files?.[0];
+            if (!file) {
+              importError.textContent = "Pilih file soal dulu.";
+              importError.hidden = false;
+              return;
+            }
+            const formData = new FormData();
+            formData.append("file", file);
+            const keyFile = keyInput.files?.[0];
+            if (keyFile) formData.append("key", keyFile);
+            submit.disabled = true;
+            try {
+              const result = await call(`/api/admin/quizzes/${target.value}/import`, {
+                method: "POST",
+                rawBody: formData,
+              });
+              dialog.close();
+              await loadQuizzes();
+              alertModal(`${result.imported} soal berhasil diimpor.`);
+            } catch (e) {
+              if (e.status === 401 || e.status === 403) return;
+              importError.textContent = e.message;
+              importError.hidden = false;
+            } finally {
+              submit.disabled = false;
+            }
+          },
+        },
+        el("label", { for: target.id }, "Ujian tujuan"),
+        target,
+        el("label", { for: fileInput.id }, "File soal (.docx atau .txt)"),
+        fileInput,
+        el("label", { for: keyInput.id }, "File kunci jawaban (opsional)"),
+        keyInput,
+        el(
+          "p",
+          { class: "small muted" },
+          "Kosongkan file kunci bila kunci sudah ada di file soal. Nomor soal boleh ketikan atau penomoran otomatis Word. Tiap soal harus punya pilihan A sampai D dan kunci.",
+        ),
+        importError,
+        el(
+          "div",
+          { class: "dialog-actions" },
+          el("button", { class: "ghost", type: "button", onclick: () => dialog.close() }, "Batal"),
+          submit,
+        ),
+      ),
+    );
+    document.body.append(dialog);
+    dialog.addEventListener("close", () => dialog.remove());
+    dialog.showModal();
   }
+
+  async function viewQuizQuestions(quizId, quizName) {
+    const count = el("p", { class: "muted" }, "Memuat soal...");
+    const list = el("div", { class: "quiz-questions-list" });
+    async function reload() {
+      try {
+        const { questions } = await call(`/api/admin/quizzes/${quizId}/questions`);
+        count.textContent = `${questions.length} soal`;
+        list.replaceChildren(
+          ...(questions.length
+            ? questions.map((q) => createQuestionCard(q, quizId, reload))
+            : [el("p", { class: "quiz-empty" }, "Belum ada soal. Gunakan Import soal.")]),
+        );
+      } catch (e) {
+        list.replaceChildren(el("p", { class: "err" }, e.message));
+      }
+    }
+    const dialog = el(
+      "dialog",
+      { class: "app-dialog quiz-questions-dialog", "aria-labelledby": "quiz-questions-title" },
+      el("h1", { id: "quiz-questions-title" }, `Soal: ${quizName}`),
+      count,
+      list,
+      el(
+        "div",
+        { class: "dialog-actions" },
+        el("button", { class: "ghost", type: "button", onclick: () => dialog.close() }, "Tutup"),
+      ),
+    );
+    document.body.append(dialog);
+    dialog.addEventListener("close", () => dialog.remove());
+    dialog.showModal();
+    await reload();
+  }
+
+  function createQuestionCard(q, quizId, reload) {
+    return el(
+      "article",
+      { class: "question-card" },
+      el(
+        "div",
+        { class: "question-header" },
+        el("span", { class: "question-number" }, `${q.question_id}.`),
+        el("span", { class: "question-text" }, q.text),
+        el(
+          "button",
+          { class: "sm ghost edit-question-btn", type: "button", onclick: () => openEditQuestionModal(quizId, q, reload) },
+          "Edit",
+        ),
+      ),
+      el(
+        "div",
+        { class: "question-options" },
+        ...["A", "B", "C", "D"].map((letter) =>
+          el(
+            "div",
+            { class: `option-item${letter === q.answer ? " is-correct" : ""}` },
+            el("span", { class: "option-letter" }, `${letter}.`),
+            q.options?.[letter] || "",
+          ),
+        ),
+      ),
+      el("div", { class: "question-answer" }, `Kunci: ${q.answer}`),
+    );
+  }
+
+  function openEditQuestionModal(quizId, q, reload) {
+    const field = (id, label, input) => [el("label", { for: id }, label), input];
+    const textInput = el("textarea", { id: "edit-q-text", rows: 4, required: true, minlength: 3, maxlength: 1000 });
+    textInput.value = q.text;
+    const optionInputs = {};
+    for (const letter of ["A", "B", "C", "D"]) {
+      optionInputs[letter] = el("input", {
+        id: `edit-q-${letter}`,
+        type: "text",
+        value: q.options?.[letter] || "",
+        required: true,
+        maxlength: 500,
+      });
+    }
+    const answerSelect = el(
+      "select",
+      { id: "edit-q-answer", required: true },
+      ...["A", "B", "C", "D"].map((l) => el("option", { value: l, selected: q.answer === l }, l)),
+    );
+    const editError = el("p", { class: "err", role: "alert", hidden: true });
+    const saveBtn = el("button", { type: "submit" }, "Simpan");
+    const dialog = el(
+      "dialog",
+      { class: "app-dialog edit-question-dialog", "aria-labelledby": "edit-question-title" },
+      el("h1", { id: "edit-question-title" }, `Edit soal ${q.question_id}`),
+      el(
+        "form",
+        {
+          class: "edit-question-form",
+          onsubmit: async (ev) => {
+            ev.preventDefault();
+            editError.hidden = true;
+            saveBtn.disabled = true;
+            try {
+              await call(`/api/admin/quizzes/${quizId}/questions/${q.question_id}`, {
+                method: "PUT",
+                body: {
+                  text: textInput.value,
+                  options: Object.fromEntries(Object.entries(optionInputs).map(([l, i]) => [l, i.value])),
+                  answer: answerSelect.value,
+                },
+              });
+              dialog.close();
+              await reload();
+            } catch (e) {
+              if (e.status === 401 || e.status === 403) return;
+              editError.textContent = e.message;
+              editError.hidden = false;
+            } finally {
+              saveBtn.disabled = false;
+            }
+          },
+        },
+        ...field("edit-q-text", "Teks soal", textInput),
+        ...["A", "B", "C", "D"].flatMap((l) => field(`edit-q-${l}`, `Pilihan ${l}`, optionInputs[l])),
+        ...field("edit-q-answer", "Kunci jawaban", answerSelect),
+        editError,
+        el(
+          "div",
+          { class: "dialog-actions" },
+          el("button", { class: "ghost", type: "button", onclick: () => dialog.close() }, "Batal"),
+          saveBtn,
+        ),
+      ),
+    );
+    document.body.append(dialog);
+    dialog.addEventListener("close", () => dialog.remove());
+    dialog.showModal();
+  }
+
   const openPasswordDialog = () => {
     const currentPassword = el("input", {
       id: "admin-current-password",
@@ -969,33 +1177,34 @@ async function dash() {
       el(
         "div",
         { class: "admin-grid-two" },
-        // Settings Panel (Left)
+        // Kolom kiri: Pengaturan + Tambah Peserta Manual
         el(
-          "section",
-          {
-            class: "admin-panel settings-panel",
-            "aria-labelledby": "settings-title",
-          },
-          el("h2", { id: "settings-title" }, "Pengaturan"),
-          el("div", { class: "settings-row" }, timerLabel, timerInput, settingsHandler),
-          timerHelp,
-          el("div", { class: "settings-row" }, pauseToggle),
-          settingsError,
-        ),
-        // Quiz Management Panel (Right)
-        el(
-          "section",
-          {
-            class: "admin-panel quiz-panel",
-            "aria-labelledby": "quiz-title",
-          },
-          el("h2", { id: "quiz-title" }, "Manajemen Ujian"),
+          "div",
+          { class: "admin-stack" },
           el(
-            "div",
-            { class: "quiz-header-actions" },
-            addParticipantBtn,
-            quizCreateBtn,
+            "section",
+            { class: "admin-panel settings-panel", "aria-labelledby": "settings-title" },
+            el("h2", { id: "settings-title" }, "Pengaturan"),
+            el("div", { class: "settings-row" }, timerLabel, timerInput, settingsHandler),
+            timerHelp,
+            el("div", { class: "settings-row" }, pauseToggle),
+            settingsError,
           ),
+          el(
+            "section",
+            { class: "admin-panel manual-participant-panel", "aria-labelledby": "manual-participant-title" },
+            el("h2", { id: "manual-participant-title" }, "Tambah Peserta Manual"),
+            el("p", { class: "muted" }, "Daftarkan satu peserta tanpa file Excel. ID peserta dibuat otomatis."),
+            el("div", { class: "quiz-header-actions" }, addParticipantBtn),
+          ),
+        ),
+        // Kolom kanan: Manajemen Ujian
+        el(
+          "section",
+          { class: "admin-panel quiz-panel", "aria-labelledby": "quiz-title" },
+          el("h2", { id: "quiz-title" }, "Manajemen Ujian"),
+          el("p", { class: "muted" }, "Peserta memakai satu ujian yang sedang berjalan. Hentikan dulu bila ingin mengganti."),
+          el("div", { class: "quiz-header-actions" }, quizCreateBtn),
           quizList,
         ),
       ),

@@ -3,6 +3,11 @@ import {
   parseParticipantWorkbook,
   ParticipantWorkbookError,
 } from "./xlsx.js";
+import {
+  buildQuestionBank,
+  extractDocumentText,
+  QuestionImportError,
+} from "./question-import.js";
 
 // Default questions loaded at build time (fallback, can be overridden by DB)
 import questions from "../backend/data/questions.json" with { type: "json" };
@@ -20,13 +25,19 @@ let ACTIVE_ANSWER_KEY = defaultAnswerKey;
 let ACTIVE_QUESTION_BY_ID = defaultQuestionById;
 
 async function loadActiveQuestions(env) {
-  const setId = await getSetting(env, 'active_question_set_id');
+  const setId = Number(await getSetting(env, 'active_question_set_id'));
+  if (!setId) {
+    ACTIVE_QUESTION_IDS = defaultQuestionIds;
+    ACTIVE_ANSWER_KEY = defaultAnswerKey;
+    ACTIVE_QUESTION_BY_ID = defaultQuestionById;
+    return;
+  }
   const result = await env.DB.prepare(
     `SELECT question_id, text, options, answer
      FROM question_questions
      WHERE set_id = ?
      ORDER BY question_id`
-  ).bind(Number(setId) || 1).all();
+  ).bind(setId).all();
 
   if (result.results.length === 0) {
     // Fallback to default questions if DB empty
@@ -715,7 +726,9 @@ async function adminQuizzes(env) {
             (SELECT COUNT(*) FROM question_questions qq WHERE qq.set_id = qs.id) as question_count
      FROM question_sets qs ORDER BY qs.id`
   ).all();
-  return json({ quizzes: sets.results });
+  return json({
+    quizzes: sets.results.map((q) => ({ ...q, is_active: Boolean(q.is_active) })),
+  });
 }
 
 async function createQuiz(request, env, username) {
@@ -739,20 +752,33 @@ async function updateQuiz(request, env, username, quizId) {
   const updates = [];
   const bindings = [];
   if (name) { updates.push("name = ?"); bindings.push(name); }
-  if (isActive !== null) { 
-    updates.push("is_active = ?"); 
-    bindings.push(isActive ? 1 : 0);
-    // If activating, deactivate others
+  if (isActive !== null) {
     if (isActive) {
-      await env.DB.prepare("UPDATE question_sets SET is_active = FALSE WHERE id != ?").bind(quizId).run();
-      await setSetting(env, 'active_question_set_id', String(quizId));
-      // Reload active questions
-      await loadActiveQuestions(env);
+      const other = await env.DB.prepare(
+        "SELECT name FROM question_sets WHERE is_active = 1 AND id != ?",
+      ).bind(quizId).first();
+      if (other) {
+        fail(409, `Ujian "${other.name}" masih berjalan. Hentikan dulu sebelum mengaktifkan ujian lain.`);
+      }
+      const count = await env.DB.prepare(
+        "SELECT COUNT(*) AS total FROM question_questions WHERE set_id = ?",
+      ).bind(quizId).first();
+      if (!Number(count?.total)) {
+        fail(422, "Ujian belum punya soal. Import soal dulu sebelum diaktifkan.");
+      }
+    }
+    updates.push("is_active = ?");
+    bindings.push(isActive ? 1 : 0);
+    if (isActive) {
+      await setSetting(env, "active_question_set_id", String(quizId));
+    } else if (Number(await getSetting(env, "active_question_set_id")) === Number(quizId)) {
+      await setSetting(env, "active_question_set_id", "0");
     }
   }
   if (!updates.length) fail(422, "Tidak ada perubahan.");
   bindings.push(quizId);
   await env.DB.prepare(`UPDATE question_sets SET ${updates.join(", ")} WHERE id = ?`).bind(...bindings).run();
+  if (isActive !== null) await loadActiveQuestions(env);
   await env.DB.prepare(
     "INSERT INTO audit_logs (admin_username, action, detail, created_at) VALUES (?, 'UPDATE_QUIZ', ?, ?)"
   ).bind(username, `Updated quiz ${quizId}`, Date.now()).run();
@@ -772,121 +798,94 @@ async function deleteQuiz(request, env, username, quizId) {
   return json({ success: true });
 }
 
-// Extract text from .docx (ZIP with word/document.xml)
-function extractDocxText(buffer) {
-  const decoder = new TextDecoder();
-  const xml = decoder.decode(buffer);
-  const docXmlMatch = xml.match(/word\/document\.xml[^]*?<w:body>([^]*?)<\/w:body>/);
-  if (docXmlMatch) {
-    return docXmlMatch[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-  }
-  return xml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-}
+const MAX_IMPORT_BYTES = 10 * 1024 * 1024;
 
-// Question import parser
-function parseQuestionText(text) {
-  // Normalize: ensure each question/option/answer starts on new line
-  let normalized = text
-    .replace(/(\d+\.)/g, '\n$1')
-    .replace(/(\[A\])/gi, '\n$1')
-    .replace(/(\[B\])/gi, '\n$1')
-    .replace(/(\[C\])/gi, '\n$1')
-    .replace(/(\[D\])/gi, '\n$1')
-    .replace(/(JAWABAN:)/gi, '\n$1');
-  
-  const lines = normalized.split('\n').map(l => l.trim()).filter(l => l.length > 0);
-  const questions = [];
-  let current = null;
-  for (const line of lines) {
-    if (/^\d+\.\s*/.test(line)) {
-      if (current) questions.push(current);
-      const idMatch = line.match(/^(\d+)\.\s*(.*)/);
-      if (idMatch) {
-        current = { question_id: Number(idMatch[1]), text: idMatch[2], options: {}, answer: null };
-      }
-    } else if (/^\[A\]/i.test(line)) {
-      if (current) current.options.A = line.slice(3).trim();
-    } else if (/^\[B\]/i.test(line)) {
-      if (current) current.options.B = line.slice(3).trim();
-    } else if (/^\[C\]/i.test(line)) {
-      if (current) current.options.C = line.slice(3).trim();
-    } else if (/^\[D\]/i.test(line)) {
-      if (current) current.options.D = line.slice(3).trim();
-    } else if (/^JAWABAN:\s*[A-D]/i.test(line)) {
-      if (current) current.answer = line.match(/[A-D]/i)[0].toUpperCase();
-    }
-  }
-  if (current) questions.push(current);
-  return questions.filter(q => q.text && q.answer && Object.keys(q.options).length === 4);
-}
-
+// Import soal dari file soal (+ file kunci bila terpisah): .docx atau .txt.
 async function importQuizQuestions(request, env, username, quizId) {
-  const contentType = request.headers.get("content-type") || "";
-  let text = "";
-  let buffer = null;
-  
-  if (contentType.includes("multipart/form-data")) {
-    try {
-      const formData = await request.formData();
-      const file = formData.get("file");
-      if (!file) fail(422, "File tidak ditemukan.");
-      const arrayBuffer = await file.arrayBuffer();
-      buffer = new Uint8Array(arrayBuffer);
-    } catch (e) {
-      fail(422, "Gagal memproses file upload. Coba gunakan format text/plain atau application/octet-stream.");
-    }
-  } else if (contentType.includes("application/octet-stream") || contentType.includes("application/vnd.openxmlformats-officedocument.wordprocessingml.document")) {
-    const arrayBuffer = await request.arrayBuffer();
-    buffer = new Uint8Array(arrayBuffer);
-  } else {
-    text = await request.text();
+  const quiz = await env.DB.prepare("SELECT id FROM question_sets WHERE id = ?").bind(quizId).first();
+  if (!quiz) fail(404, "Ujian tidak ditemukan.");
+
+  let form;
+  try {
+    form = await request.formData();
+  } catch {
+    fail(422, "Unggahan tidak valid.");
+  }
+  const file = form.get("file");
+  const keyFile = form.get("key");
+  if (!file || typeof file === "string" || !file.size) fail(422, "File soal wajib diunggah.");
+  const hasKey = keyFile && typeof keyFile !== "string" && keyFile.size > 0;
+  if (file.size > MAX_IMPORT_BYTES || (hasKey && keyFile.size > MAX_IMPORT_BYTES)) {
+    fail(422, "File melebihi 10 MB.");
   }
 
-  // Process binary buffer (for .docx files)
-  if (buffer) {
-    // Try to detect .docx (PK header = ZIP file)
-    if (buffer[0] === 0x50 && buffer[1] === 0x4B) {
-      text = extractDocxText(buffer);
-    } else {
-      text = new TextDecoder().decode(buffer);
-    }
+  let parsed;
+  try {
+    const questionText = extractDocumentText(new Uint8Array(await file.arrayBuffer()));
+    const keyText = hasKey ? extractDocumentText(new Uint8Array(await keyFile.arrayBuffer())) : null;
+    parsed = buildQuestionBank(questionText, keyText);
+  } catch (e) {
+    if (e instanceof QuestionImportError) fail(422, e.message);
+    throw e;
   }
-  const parsed = parseQuestionText(text);
-  if (!parsed.length) fail(422, "Tidak ada soal valid ditemukan. Periksa format file.");
-  // Check for duplicate question_ids in this import
-  const importIds = new Set();
-  for (const q of parsed) {
-    if (importIds.has(q.question_id)) fail(422, `ID soal duplikat dalam import: ${q.question_id}`);
-    importIds.add(q.question_id);
-  }
-  // Check existing question_ids in this set
+
   const existing = await env.DB.prepare(
-    "SELECT question_id FROM question_questions WHERE set_id = ?"
+    "SELECT question_id FROM question_questions WHERE set_id = ?",
   ).bind(quizId).all();
-  const existingIds = new Set(existing.results.map(r => r.question_id));
-  for (const q of parsed) {
-    if (existingIds.has(q.question_id)) fail(409, `ID soal ${q.question_id} sudah ada di ujian ini.`);
+  const existingIds = new Set(existing.results.map((r) => r.question_id));
+  const duplicates = parsed.filter((q) => existingIds.has(q.question_id)).map((q) => q.question_id);
+  if (duplicates.length) {
+    fail(409, `Soal nomor ${duplicates.join(", ")} sudah ada di ujian ini.`);
   }
-  // Insert
-  const batch = await env.DB.batch(
-    parsed.map(q => env.DB.prepare(
-      `INSERT INTO question_questions (set_id, question_id, text, options, answer)
-       VALUES (?, ?, ?, ?, ?)`
-    ).bind(quizId, q.question_id, q.text, JSON.stringify(q.options), q.answer))
+
+  const insert = env.DB.prepare(
+    "INSERT INTO question_questions (set_id, question_id, text, options, answer) VALUES (?, ?, ?, ?, ?)",
   );
-  const imported = batch.reduce((sum, r) => sum + r.meta.changes, 0);
+  for (let i = 0; i < parsed.length; i += 50) {
+    await env.DB.batch(
+      parsed.slice(i, i + 50).map((q) =>
+        insert.bind(quizId, q.question_id, q.text, JSON.stringify(q.options), q.answer),
+      ),
+    );
+  }
+
+  const activeSetId = await getSetting(env, "active_question_set_id");
+  if (Number(activeSetId) === Number(quizId)) await loadActiveQuestions(env);
+
   await env.DB.prepare(
-    "INSERT INTO audit_logs (admin_username, action, detail, created_at) VALUES (?, 'IMPORT_QUESTIONS', ?, ?)"
-  ).bind(username, `Imported ${imported} questions to quiz ${quizId}`, Date.now()).run();
-  return json({ imported, total_in_quiz: existingIds.size + imported });
+    "INSERT INTO audit_logs (admin_username, action, detail, created_at) VALUES (?, 'IMPORT_QUESTIONS', ?, ?)",
+  ).bind(username, `Imported ${parsed.length} questions to quiz ${quizId}`, Date.now()).run();
+  return json({ imported: parsed.length, total_in_quiz: existingIds.size + parsed.length });
 }
 
 async function deleteQuizQuestion(request, env, username, quizId, questionId) {
   await env.DB.prepare("DELETE FROM question_questions WHERE set_id = ? AND question_id = ?")
     .bind(quizId, questionId).run();
-  await env.DB.prepare(
-    "INSERT INTO audit_logs (admin_username, action, detail, created_at) VALUES (?, 'DELETE_QUESTION', ?, ?)"
-  ).bind(username, `Deleted question ${questionId} from quiz ${quizId}`, Date.now()).run();
+  const activeSetId = await getSetting(env, "active_question_set_id");
+  if (Number(activeSetId) === Number(quizId)) await loadActiveQuestions(env);
+  return json({ success: true });
+}
+
+async function updateQuizQuestion(request, env, username, quizId, questionId) {
+  const body = await requestJson(request);
+  const text = cleanDisplay(body.text || "");
+  if (text.length < 3) fail(422, "Teks soal minimal 3 karakter.");
+  const options = {};
+  for (const letter of ["A", "B", "C", "D"]) {
+    const value = cleanDisplay(body.options?.[letter] || "");
+    if (!value) fail(422, `Pilihan ${letter} wajib diisi.`);
+    options[letter] = value;
+  }
+  const answer = String(body.answer || "").toUpperCase();
+  if (!["A", "B", "C", "D"].includes(answer)) fail(422, "Kunci jawaban harus A, B, C, atau D.");
+
+  const updated = await env.DB.prepare(
+    "UPDATE question_questions SET text = ?, options = ?, answer = ? WHERE set_id = ? AND question_id = ?"
+  ).bind(text, JSON.stringify(options), answer, quizId, questionId).run();
+  if (!updated.meta.changes) fail(404, "Soal tidak ditemukan.");
+
+  const activeSetId = await getSetting(env, "active_question_set_id");
+  if (Number(activeSetId) === Number(quizId)) await loadActiveQuestions(env);
   return json({ success: true });
 }
 
@@ -897,8 +896,8 @@ async function attemptState(request, env) {
   if (quizPaused) {
     return json({ status: "PAUSED", message: "Evaluasi dijeda oleh administrator." });
   }
-  const timerStartedAt = await ensureTimerStarted(attempt, env);
-  if (remainingTimeMs(timerStartedAt) === 0) {
+  const timerInfo = await ensureTimerStarted(attempt, env);
+  if (remainingTimeMs(timerInfo.timerStartedAt, Date.now(), timerInfo.timerLimitMs) === 0) {
     await completeAttempt(attempt, env, true);
     const current = await env.DB.prepare("SELECT status FROM attempts WHERE id = ?")
       .bind(attempt.id)
@@ -919,7 +918,7 @@ async function attemptState(request, env) {
     department: attempt.department,
     questions: Array.from(ACTIVE_QUESTION_BY_ID.values()),
     answers,
-    remaining_ms: remainingTimeMs(timerStartedAt.timerStartedAt, Date.now(), timerStartedAt.timerLimitMs),
+    remaining_ms: remainingTimeMs(timerInfo.timerStartedAt, Date.now(), timerInfo.timerLimitMs),
   });
 }
 
@@ -1521,9 +1520,28 @@ async function route(request, env) {
     if (quizImportMatch && method === "POST") {
       return importQuizQuestions(request, env, username, Number(quizImportMatch[1]));
     }
+    const quizQuestionsMatch = path.match(/^\/api\/admin\/quizzes\/(\d+)\/questions$/);
+    if (quizQuestionsMatch && method === "GET") {
+      const quizId = Number(quizQuestionsMatch[1]);
+      const questions = await env.DB.prepare(
+        `SELECT question_id, text, options, answer
+         FROM question_questions
+         WHERE set_id = ?
+         ORDER BY question_id`
+      ).bind(quizId).all();
+      return json({ questions: questions.results.map(r => ({
+        question_id: r.question_id,
+        text: r.text,
+        options: JSON.parse(r.options),
+        answer: r.answer,
+      })) });
+    }
     const quizQuestionMatch = path.match(/^\/api\/admin\/quizzes\/(\d+)\/questions\/(\d+)$/);
     if (quizQuestionMatch && method === "DELETE") {
       return deleteQuizQuestion(request, env, username, Number(quizQuestionMatch[1]), Number(quizQuestionMatch[2]));
+    }
+    if (quizQuestionMatch && method === "PUT") {
+      return updateQuizQuestion(request, env, username, Number(quizQuestionMatch[1]), Number(quizQuestionMatch[2]));
     }
     if (path === "/api/admin/attempts" && method === "GET") {
       return adminAttempts(url, env);
