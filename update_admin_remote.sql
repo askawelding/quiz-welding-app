@@ -1,0 +1,1 @@
+UPDATE admins SET password_hash = 'pbkdf2$100000$9fb7cff20c40b976d6242113cf8d7888$d15202a7698f1f797d1f0a24f8b17c605151a0e53481399d9134995089c2e8bb' WHERE username = 'admin';

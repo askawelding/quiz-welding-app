@@ -1426,6 +1426,9 @@ async function allowRetry(request, participantId, env, adminUsername) {
 }
 
 async function exportWorkbook(env) {
+  await loadActiveQuestions(env);
+  const questions = Array.from(ACTIVE_QUESTION_BY_ID.values());
+  const answerKey = ACTIVE_ANSWER_KEY;
   const rows = await env.DB.prepare(
     `SELECT a.id, a.attempt_no, a.status, a.score, a.correct_count, a.wrong_count,
        a.started_at, p.name_original, p.department
